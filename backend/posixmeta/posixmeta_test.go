@@ -109,6 +109,14 @@ func writeSidecar(t *testing.T, rawDir, remote string, sc *sidecarData) {
 	writeFile(t, filepath.Join(rawDir, sidecarRel(remote)), string(payload))
 }
 
+// assertNoSidecar fails if remote has a sidecar in the current layout.
+func assertNoSidecar(t *testing.T, rawDir, remote string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(rawDir, sidecarRel(remote))); !os.IsNotExist(err) {
+		t.Fatalf("unexpected sidecar for %q (stat err=%v)", remote, err)
+	}
+}
+
 func readSidecar(t *testing.T, rawDir, remote string) sidecarData {
 	t.Helper()
 	payload, err := os.ReadFile(filepath.Join(rawDir, sidecarRel(remote)))
@@ -369,6 +377,367 @@ func TestBuildSparseSidecarInheritsParentOwner(t *testing.T) {
 	}
 	if sc.GID != nil {
 		t.Fatalf("gid must stay inherited, got %+v", sc)
+	}
+}
+
+func TestDefaultModeInheritsParentMode(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"inherit_parent_mode": "true"})
+
+	// The remote root has no parent: it keeps default_dir_mode, and a file
+	// directly below it is that directory's mode masked to 0666.
+	if got := f.defaultMode(ctx, "", true); got != 0o755 {
+		t.Errorf("root mode = %04o, want 0755", got)
+	}
+	if got := f.defaultMode(ctx, "top.txt", false); got != 0o644 {
+		t.Errorf("top-level file mode = %04o, want 0644", got)
+	}
+
+	writeSidecar(t, rawDir, "proj", &sidecarData{Version: sidecarSchemaVersion, Mode: "0750"})
+	writeSidecar(t, rawDir, "sg", &sidecarData{Version: sidecarSchemaVersion, Mode: "02755"})
+
+	// A directory's own sidecar is never its own baseline; its children's is.
+	if got := f.defaultMode(ctx, "proj", true); got != 0o755 {
+		t.Errorf("proj mode = %04o, want the root default 0755", got)
+	}
+	if got := f.defaultMode(ctx, "proj/f.txt", false); got != 0o640 {
+		t.Errorf("proj/f.txt mode = %04o, want 0640", got)
+	}
+	if got := f.defaultMode(ctx, "proj/sub", true); got != 0o750 {
+		t.Errorf("proj/sub mode = %04o, want the parent's 0750", got)
+	}
+	// Inheritance is transitive: an intermediate directory without its own
+	// sidecar passes the nearest recorded mode down.
+	if got := f.defaultMode(ctx, "proj/sub/deeper/f.txt", false); got != 0o640 {
+		t.Errorf("nested file mode = %04o, want 0640", got)
+	}
+	// Directories keep setuid/setgid/sticky; files drop them with the execute
+	// bits.
+	if got := f.defaultMode(ctx, "sg/sub", true); got != 0o2755 {
+		t.Errorf("sg/sub mode = %04o, want the parent's 02755", got)
+	}
+	if got := f.defaultMode(ctx, "sg/f.txt", false); got != 0o644 {
+		t.Errorf("sg/f.txt mode = %04o, want 0644", got)
+	}
+
+	// Without the option the configured defaults still apply, and with it
+	// default_file_mode is never consulted (the chain bottoms out at
+	// default_dir_mode).
+	off := newTestFs(t, rawDir, nil)
+	if got := off.defaultMode(ctx, "proj/f.txt", false); got != 0o644 {
+		t.Errorf("option off: proj/f.txt mode = %04o, want 0644", got)
+	}
+	if got := off.defaultMode(ctx, "sg/sub", true); got != 0o755 {
+		t.Errorf("option off: sg/sub mode = %04o, want 0755", got)
+	}
+
+	on := newTestFs(t, rawDir, map[string]string{
+		"inherit_parent_mode": "true",
+		"default_file_mode":   "0600",
+		"default_dir_mode":    "0750",
+	})
+	if got := on.defaultMode(ctx, "top.txt", false); got != 0o640 {
+		t.Errorf("default_file_mode must be unused: file mode = %04o, want 0640", got)
+	}
+	if got := on.defaultMode(ctx, "proj/f.txt", false); got != 0o640 {
+		t.Errorf("recorded parent mode = %04o, want 0640", got)
+	}
+}
+
+func TestBuildSparseSidecarInheritsParentMode(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"inherit_parent_mode": "true"})
+
+	writeSidecar(t, rawDir, "proj", &sidecarData{Version: sidecarSchemaVersion, Mode: "0750"})
+
+	// Matching the inherited mode must stay sparse.
+	if sc := f.buildSparseSidecar(ctx, "proj/f.txt", false, resolvedMeta{mode: 0o640, hasMode: true}); sc != nil {
+		t.Fatalf("expected nil sidecar for an inherited file mode, got %+v", sc)
+	}
+	if sc := f.buildSparseSidecar(ctx, "proj/sub", true, resolvedMeta{mode: 0o750, hasMode: true}); sc != nil {
+		t.Fatalf("expected nil sidecar for an inherited directory mode, got %+v", sc)
+	}
+
+	// A different mode persists only the mode.
+	sc := f.buildSparseSidecar(ctx, "proj/f.txt", false, resolvedMeta{mode: 0o600, hasMode: true})
+	if sc == nil || sc.Mode != "0600" {
+		t.Fatalf("expected mode 0600 override, got %+v", sc)
+	}
+	if sc.UID != nil || sc.GID != nil {
+		t.Fatalf("uid/gid must remain sparse, got %+v", sc)
+	}
+}
+
+func TestResolveInheritsParentMode(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"inherit_parent_mode": "true"})
+
+	// The parent gains its mode before the child exists, so the child is a
+	// genuine sparse entry with no recorded mode of its own.
+	if err := os.MkdirAll(filepath.Join(rawDir, "proj"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	setmetaForTest(t, f, "proj", "mode", "0750")
+	writeFile(t, filepath.Join(rawDir, "proj", "f.txt"), "hello")
+
+	res, err := f.resolve(ctx, "proj/f.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(proj/f.txt): %v", err)
+	}
+	if res.mode != 0o640 || res.hasMode {
+		t.Fatalf("proj/f.txt resolved = %04o hasMode=%v, want inherited 0640", res.mode, res.hasMode)
+	}
+	assertNoSidecar(t, rawDir, "proj/f.txt")
+
+	// A parent chmod freezes the sparse child at the mode it already had: the
+	// new directory mode is the default for entries created afterwards.
+	setmetaForTest(t, f, "proj", "mode", "0711")
+	if sc := readSidecar(t, rawDir, "proj/f.txt"); sc.Mode != "0640" {
+		t.Fatalf("proj/f.txt pinned mode = %q, want 0640", sc.Mode)
+	}
+	res, err = f.resolve(ctx, "proj/f.txt", false)
+	if err != nil {
+		t.Fatalf("resolve after chmod: %v", err)
+	}
+	if res.mode != 0o640 || !res.hasMode {
+		t.Fatalf("proj/f.txt resolved = %04o hasMode=%v, want the pinned 0640", res.mode, res.hasMode)
+	}
+
+	// An entry created after the chmod uses the new mode and stays sparse.
+	writeFile(t, filepath.Join(rawDir, "proj", "new.txt"), "hello")
+	res, err = f.resolve(ctx, "proj/new.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(proj/new.txt): %v", err)
+	}
+	if res.mode != 0o600 || res.hasMode {
+		t.Fatalf("proj/new.txt resolved = %04o hasMode=%v, want 0600", res.mode, res.hasMode)
+	}
+	assertNoSidecar(t, rawDir, "proj/new.txt")
+
+	// The directory itself keeps its own recorded mode.
+	res, err = f.resolve(ctx, "proj", true)
+	if err != nil {
+		t.Fatalf("resolve(proj): %v", err)
+	}
+	if res.mode != 0o711 || !res.hasMode {
+		t.Fatalf("proj resolved = %04o hasMode=%v, want 0711", res.mode, res.hasMode)
+	}
+}
+
+// A directory chmod must not silently rewrite what is already inside it: the
+// direct children are frozen at the attributes they resolved to before the
+// change, one level deep, and only entries created afterwards inherit.
+func TestChmodDirPinsChildAttrs(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"inherit_parent_mode": "true"})
+
+	if err := os.MkdirAll(filepath.Join(rawDir, "proj"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	setmetaForTest(t, f, "proj", "mode", "0750")
+
+	writeFile(t, filepath.Join(rawDir, "proj", "pinned.txt"), "x")
+	writeFile(t, filepath.Join(rawDir, "proj", "own.txt"), "x")
+	writeFile(t, filepath.Join(rawDir, "proj", "sub", "deep.txt"), "x")
+	setmetaForTest(t, f, "proj/own.txt", "mode", "0700")
+
+	assertNoSidecar(t, rawDir, "proj/pinned.txt")
+	assertNoSidecar(t, rawDir, "proj/sub")
+
+	setmetaForTest(t, f, "proj", "mode", "0710")
+
+	// The file is frozen at 0750 & 0666, the subdirectory at 0750 verbatim.
+	if sc := readSidecar(t, rawDir, "proj/pinned.txt"); sc.Mode != "0640" {
+		t.Fatalf("pinned.txt mode = %q, want 0640", sc.Mode)
+	}
+	if sc := readSidecar(t, rawDir, "proj/sub"); sc.Mode != "0750" {
+		t.Fatalf("sub mode = %q, want 0750", sc.Mode)
+	}
+	// An entry with its own mode is unaffected.
+	if sc := readSidecar(t, rawDir, "proj/own.txt"); sc.Mode != "0700" {
+		t.Fatalf("own.txt mode = %q, want its own 0700", sc.Mode)
+	}
+	// One level is enough: the grandchild derives from the frozen subdirectory
+	// mode and keeps 0640 without a sidecar of its own.
+	assertNoSidecar(t, rawDir, "proj/sub/deep.txt")
+	for remote, want := range map[string]os.FileMode{"proj/pinned.txt": 0o640, "proj/sub": 0o750, "proj/sub/deep.txt": 0o640} {
+		res, err := f.resolve(ctx, remote, remote == "proj/sub")
+		if err != nil {
+			t.Fatalf("resolve(%s): %v", remote, err)
+		}
+		if res.mode != want {
+			t.Fatalf("%s resolved = %04o, want %04o", remote, res.mode, want)
+		}
+	}
+
+	// Entries created after the chmod use the new mode.
+	writeFile(t, filepath.Join(rawDir, "proj", "new.txt"), "x")
+	res, err := f.resolve(ctx, "proj/new.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(proj/new.txt): %v", err)
+	}
+	if res.mode != 0o600 || res.hasMode {
+		t.Fatalf("new.txt resolved = %04o hasMode=%v, want 0600", res.mode, res.hasMode)
+	}
+	assertNoSidecar(t, rawDir, "proj/new.txt")
+
+	// A metadata update that changes neither mode nor owner pins nothing.
+	writeFile(t, filepath.Join(rawDir, "proj", "btime.txt"), "x")
+	assertNoSidecar(t, rawDir, "proj/btime.txt")
+	setmetaForTest(t, f, "proj", "btime", "2026-01-01T00:00:00Z")
+	assertNoSidecar(t, rawDir, "proj/btime.txt")
+}
+
+// The same freeze applies to a directory chown when inherit_parent_owner is on.
+func TestChownDirPinsChildAttrs(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"inherit_parent_owner": "true"})
+
+	if err := os.MkdirAll(filepath.Join(rawDir, "proj"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	setmetaForTest(t, f, "proj", "uid", "2001", "gid", "2002")
+	writeFile(t, filepath.Join(rawDir, "proj", "inherited.txt"), "x")
+	writeFile(t, filepath.Join(rawDir, "proj", "own.txt"), "x")
+	writeFile(t, filepath.Join(rawDir, "proj", "sub", "deep.txt"), "x")
+	setmetaForTest(t, f, "proj/own.txt", "uid", "4004")
+
+	assertNoSidecar(t, rawDir, "proj/inherited.txt")
+	assertNoSidecar(t, rawDir, "proj/sub")
+
+	// Handing the directory to another owner must not retarget its content.
+	setmetaForTest(t, f, "proj", "uid", "3001", "gid", "3002")
+
+	sc := readSidecar(t, rawDir, "proj/inherited.txt")
+	if sc.UID == nil || *sc.UID != 2001 || sc.GID == nil || *sc.GID != 2002 {
+		t.Fatalf("inherited.txt sidecar = %+v, want uid/gid 2001/2002", sc)
+	}
+	sc = readSidecar(t, rawDir, "proj/sub")
+	if sc.UID == nil || *sc.UID != 2001 || sc.GID == nil || *sc.GID != 2002 {
+		t.Fatalf("sub sidecar = %+v, want uid/gid 2001/2002", sc)
+	}
+	if sc = readSidecar(t, rawDir, "proj/own.txt"); sc.UID == nil || *sc.UID != 4004 || sc.GID == nil || *sc.GID != 2002 {
+		t.Fatalf("own.txt sidecar = %+v, want its own uid 4004 and the frozen gid 2002", sc)
+	}
+	assertNoSidecar(t, rawDir, "proj/sub/deep.txt")
+
+	res, err := f.resolve(ctx, "proj/sub/deep.txt", false)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if res.uid != 2001 || res.gid != 2002 {
+		t.Fatalf("deep.txt resolved uid/gid = %d/%d, want the frozen 2001/2002", res.uid, res.gid)
+	}
+
+	// Credentials created afterwards inherit the new directory owner.
+	writeFile(t, filepath.Join(rawDir, "proj", "new.txt"), "x")
+	res, err = f.resolve(ctx, "proj/new.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(new.txt): %v", err)
+	}
+	if res.uid != 3001 || res.gid != 3002 {
+		t.Fatalf("new.txt resolved uid/gid = %d/%d, want inherited 3001/3002", res.uid, res.gid)
+	}
+	assertNoSidecar(t, rawDir, "proj/new.txt")
+}
+
+// A directory chmod that makes a child's recorded mode the inherited one turns
+// that override into a no-op, so the sidecar must be dropped (invariant 1)
+// rather than left behind pinning nothing.
+func TestChmodDirDropsRedundantChildSidecar(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"inherit_parent_mode": "true"})
+
+	if err := os.MkdirAll(filepath.Join(rawDir, "proj"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	setmetaForTest(t, f, "proj", "mode", "0750")
+	writeFile(t, filepath.Join(rawDir, "proj", "f.txt"), "x")
+	setmetaForTest(t, f, "proj/f.txt", "mode", "0644")
+	if sc := readSidecar(t, rawDir, "proj/f.txt"); sc.Mode != "0644" {
+		t.Fatalf("f.txt sidecar = %+v, want mode 0644", sc)
+	}
+
+	// 0755 makes 0644 what f.txt inherits, so its override records nothing.
+	setmetaForTest(t, f, "proj", "mode", "0755")
+	assertNoSidecar(t, rawDir, "proj/f.txt")
+
+	res, err := f.resolve(ctx, "proj/f.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(proj/f.txt): %v", err)
+	}
+	if res.mode != 0o644 || res.hasMode {
+		t.Fatalf("f.txt resolved = %04o hasMode=%v, want the inherited 0644", res.mode, res.hasMode)
+	}
+}
+
+// A child that still records something else keeps its sidecar, but the field
+// the new baseline supplies is dropped so it cannot linger redundantly.
+func TestChmodDirDropsRedundantModeKeepsBTime(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"inherit_parent_mode": "true"})
+
+	if err := os.MkdirAll(filepath.Join(rawDir, "proj"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	setmetaForTest(t, f, "proj", "mode", "0750")
+	writeFile(t, filepath.Join(rawDir, "proj", "kept.txt"), "x")
+	setmetaForTest(t, f, "proj/kept.txt", "mode", "0644", "btime", "2026-01-02T03:04:05Z")
+	if sc := readSidecar(t, rawDir, "proj/kept.txt"); sc.Mode != "0644" || sc.BTime == "" {
+		t.Fatalf("kept.txt sidecar = %+v, want mode 0644 and a btime", sc)
+	}
+
+	setmetaForTest(t, f, "proj", "mode", "0755")
+
+	sc := readSidecar(t, rawDir, "proj/kept.txt")
+	if sc.Mode != "" {
+		t.Fatalf("kept.txt sidecar mode = %q, want it dropped as redundant", sc.Mode)
+	}
+	if sc.BTime != "2026-01-02T03:04:05Z" {
+		t.Fatalf("kept.txt sidecar btime = %q, want it preserved", sc.BTime)
+	}
+	res, err := f.resolve(ctx, "proj/kept.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(proj/kept.txt): %v", err)
+	}
+	if res.mode != 0o644 || res.hasMode {
+		t.Fatalf("kept.txt resolved = %04o hasMode=%v, want the inherited 0644", res.mode, res.hasMode)
+	}
+}
+
+// The same sparseness rule applies to owners: a directory chown that makes a
+// child's recorded owner the inherited one leaves nothing to override.
+func TestChownDirDropsRedundantChildSidecar(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, nil) // inherit_parent_owner is on by default
+
+	if err := os.MkdirAll(filepath.Join(rawDir, "proj"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	writeFile(t, filepath.Join(rawDir, "proj", "a.txt"), "x")
+	setmetaForTest(t, f, "proj/a.txt", "uid", "3001")
+	if sc := readSidecar(t, rawDir, "proj/a.txt"); sc.UID == nil || *sc.UID != 3001 {
+		t.Fatalf("a.txt sidecar = %+v, want uid 3001", sc)
+	}
+
+	setmetaForTest(t, f, "proj", "uid", "3001")
+	assertNoSidecar(t, rawDir, "proj/a.txt")
+
+	res, err := f.resolve(ctx, "proj/a.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(proj/a.txt): %v", err)
+	}
+	// resolve reports an inherited owner as pinned, so only the value matters.
+	if res.uid != 3001 {
+		t.Fatalf("a.txt resolved uid = %d, want the inherited 3001", res.uid)
 	}
 }
 

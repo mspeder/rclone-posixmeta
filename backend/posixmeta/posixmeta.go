@@ -103,7 +103,7 @@ func init() {
 			},
 			{
 				Name:    "default_file_mode",
-				Help:    "Default POSIX mode for regular files when no sidecar override exists (octal).",
+				Help:    "Default POSIX mode for regular files when no sidecar override exists (octal). Unused when inherit_parent_mode is enabled, which derives the file mode from its parent directory instead.",
 				Default: "0644",
 			},
 			{
@@ -123,8 +123,13 @@ func init() {
 			},
 			{
 				Name:    "inherit_parent_owner",
-				Help:    "Inherit uid/gid from the nearest ancestor directory with an explicit override before falling back to defaults.",
+				Help:    "Inherit uid/gid from the nearest ancestor directory with an explicit override before falling back to defaults. A directory chown freezes its existing direct children at their current owner and drops an override that becomes equal to the inherited one, so the new owner applies to entries created afterwards (retarget an existing tree with chown -R).",
 				Default: true,
+			},
+			{
+				Name:    "inherit_parent_mode",
+				Help:    "Derive an entry's default mode from its parent directory instead of default_file_mode/default_dir_mode: directories inherit the nearest ancestor directory's recorded mode exactly (setuid/setgid/sticky included), regular files inherit that mode with the execute and special bits removed (mode & 0666), and the remote's root falls back to default_dir_mode. Entries whose mode equals the inherited value stay sparse. A directory chmod freezes its existing direct children at their current mode and drops an override that becomes equal to the inherited one, so the new mode applies to entries created afterwards (retarget an existing tree with chmod -R). default_file_mode is unused while this is enabled.",
+				Default: false,
 			},
 			{
 				Name:    "sidecar_prefix",
@@ -230,6 +235,7 @@ type Options struct {
 	DefaultUID         int           `config:"default_uid"`
 	DefaultGID         int           `config:"default_gid"`
 	InheritParentOwner bool          `config:"inherit_parent_owner"`
+	InheritParentMode  bool          `config:"inherit_parent_mode"`
 	SidecarPrefix      string        `config:"sidecar_prefix"`
 	SidecarLayout      string        `config:"sidecar_layout"`
 	OnCorrupt          string        `config:"on_corrupt"`
@@ -1055,7 +1061,7 @@ func (f *Fs) afterPut(ctx context.Context, remote string, src fs.ObjectInfo, opt
 	// A fresh upload is a new object: resolve from defaults and apply only the
 	// attributes carried by the write.
 	fresh := resolvedMeta{
-		mode: f.defaultFileMode,
+		mode: f.defaultMode(ctx, f.absRemote(remote), false),
 		uid:  f.defaultUID,
 		gid:  f.defaultGID,
 	}
@@ -1728,16 +1734,13 @@ func readSidecarObject(ctx context.Context, base fs.Fs, scPath string) (*sidecar
 
 // resolve computes the effective POSIX attributes for remote.
 //
-// The entry's own sidecar is read first and ancestors are only consulted for the
-// ownership fields it does not override, so a fully specified sidecar costs one
-// lookup instead of one per path component.
+// The entry's own sidecar is read first; ancestors are only consulted for the
+// attributes it does not override (mode with inherit_parent_mode, uid/gid with
+// inherit_parent_owner), so a fully specified sidecar costs one lookup instead
+// of one per path component.
 func (f *Fs) resolve(ctx context.Context, remote string, isDir bool) (resolvedMeta, error) {
 	var res resolvedMeta
-	if isDir {
-		res.mode = f.defaultDirMode
-	} else {
-		res.mode = f.defaultFileMode
-	}
+	res.mode = f.defaultMode(ctx, f.absRemote(remote), isDir)
 	res.uid = f.defaultUID
 	res.gid = f.defaultGID
 
@@ -1814,12 +1817,86 @@ func (f *Fs) inheritedOwner(ctx context.Context, absRemote string) (uid, gid *ui
 	return uid, gid
 }
 
-// buildSparseSidecar returns nil if all fields match defaults / inherited parent owner.
-func (f *Fs) buildSparseSidecar(ctx context.Context, remote string, isDir bool, desired resolvedMeta) *sidecarData {
-	defaultMode := f.defaultFileMode
-	if isDir {
-		defaultMode = f.defaultDirMode
+// defaultMode returns the mode an entry resolves to when neither its own sidecar
+// nor an explicit override applies. It is both the getattr value and the
+// sparseness baseline of buildSparseSidecar, so an entry that matches it needs no
+// metadata of its own.
+//
+// Without inherit_parent_mode this is default_file_mode / default_dir_mode. With
+// it, a directory inherits the nearest ancestor directory's recorded mode
+// verbatim (setuid/setgid/sticky included) and a regular file inherits that mode
+// masked to 0666, i.e. without the execute and special bits: a 0755 directory
+// yields 0644 files, so a default-umask create still writes no sidecar. The
+// chain bottoms out at default_dir_mode (the root's own default), which makes
+// default_file_mode unused in this mode.
+func (f *Fs) defaultMode(ctx context.Context, absRemote string, isDir bool) os.FileMode {
+	if !f.opt.InheritParentMode {
+		if isDir {
+			return f.defaultDirMode
+		}
+		return f.defaultFileMode
 	}
+	parent := f.inheritedDirMode(ctx, absRemote)
+	if isDir {
+		return parent
+	}
+	return parent & 0o666
+}
+
+// inheritedDirMode returns the mode of the nearest ancestor directory of
+// absRemote that records one, falling back to default_dir_mode.
+//
+// The entry's own sidecar is never consulted: resolve applies it afterwards, and
+// using it as the baseline would make buildSparseSidecar compare an override
+// against itself (so a reverted sidecar could never be deleted). The walk uses
+// the same base-relative ancestor set as inheritedOwner; the filesystem root
+// entry itself never inherits from above it.
+func (f *Fs) inheritedDirMode(ctx context.Context, absRemote string) os.FileMode {
+	if absRemote == f.absRemote("") {
+		// The filesystem root has no parent inside this Fs.
+		return f.defaultDirMode
+	}
+	for _, ancestor := range ancestorDirs(absRemote) {
+		if mode, ok := f.recordedMode(ctx, ancestor); ok {
+			return mode
+		}
+	}
+	if parentRemote(absRemote) == "" {
+		// Directly below the base root, which is a directory too.
+		if mode, ok := f.recordedMode(ctx, ""); ok {
+			return mode
+		}
+	}
+	return f.defaultDirMode
+}
+
+// recordedMode returns the mode recorded in the sidecar of absRemote, if any.
+// Unreadable or unparsable ancestor sidecars are counted and skipped: mode
+// inheritance is best-effort and must not make every stat fail.
+func (f *Fs) recordedMode(ctx context.Context, absRemote string) (os.FileMode, bool) {
+	sc, err := f.getSidecarAbs(ctx, absRemote)
+	if err != nil {
+		fs.CountError(ctx, err)
+		fs.Debugf(f, "posixmeta: cannot read ancestor sidecar %q: %v", absRemote, err)
+		return 0, false
+	}
+	if sc == nil || sc.Mode == "" {
+		return 0, false
+	}
+	mode, err := parseOctalMode(sc.Mode, f.defaultDirMode)
+	if err != nil {
+		fs.CountError(ctx, err)
+		fs.Debugf(f, "posixmeta: invalid mode in ancestor sidecar %q: %v", absRemote, err)
+		return 0, false
+	}
+	return mode, true
+}
+
+// buildSparseSidecar returns nil if all fields match the resolved defaults
+// (default_*_mode or the inherited parent mode, and default_*_id or the
+// inherited ancestor owner).
+func (f *Fs) buildSparseSidecar(ctx context.Context, remote string, isDir bool, desired resolvedMeta) *sidecarData {
+	defaultMode := f.defaultMode(ctx, f.absRemote(remote), isDir)
 
 	inheritedUID := f.defaultUID
 	inheritedGID := f.defaultGID
@@ -1866,6 +1943,100 @@ func (f *Fs) buildSparseSidecar(ctx context.Context, remote string, isDir bool, 
 		return nil
 	}
 	return sc
+}
+
+// pinChildAttrs freezes the direct children of dir at the attributes they
+// resolved to before dir's own metadata changed, so a directory chmod/chown
+// sets the default for entries created afterwards (like a local filesystem)
+// instead of silently rewriting what is already inside it.
+//
+// old is dir's resolution captured before the update. It is exactly what the
+// direct children inherited, so no ancestor walk is needed here. Only the
+// attributes an entry does not record itself are pinned, and one level is
+// enough: a pinned child is the new baseline for its own subtree.
+//
+// The same pass keeps the tree sparse after the change: when the new baseline
+// lands on the values a child records itself, that sidecar no longer overrides
+// anything and is deleted (invariant 1) instead of lingering as an object that
+// pins nothing. A child whose sidecar still holds an override is only rewritten
+// when the pin or that cleanup actually changes it.
+//
+// Errors are counted and logged rather than returned: the caller's own update
+// already succeeded, queued sidecar writes are retried in the background, and a
+// remote hiccup must not turn a successful chmod/chown into an error.
+func (f *Fs) pinChildAttrs(ctx context.Context, dir string, old resolvedMeta) {
+	if !f.opt.InheritParentMode && !f.opt.InheritParentOwner {
+		return
+	}
+	entries, err := f.List(ctx, dir)
+	if err != nil {
+		fs.CountError(ctx, err)
+		fs.Debugf(f, "posixmeta: cannot list %q to pin child metadata: %v", dir, err)
+		return
+	}
+	for _, entry := range entries {
+		child := entry.Remote()
+		if isLinkRemote(child) {
+			// Either a proxied symlink or a literal *.rclonelink payload: its
+			// mode comes from --link-perms and the target from the payload or
+			// the sidecar, so there is no mode or owner to inherit.
+			continue
+		}
+		_, isDir := entry.(fs.Directory)
+		// Resolve reports inherited values as if they were recorded, so the
+		// child's own sidecar is what decides whether an attribute is inherited
+		// or already pinned by the entry itself.
+		own, err := f.getSidecar(ctx, child)
+		if err != nil {
+			fs.CountError(ctx, err)
+			fs.Debugf(f, "posixmeta: cannot read sidecar of %q while pinning child metadata: %v", child, err)
+			continue
+		}
+		cur, err := f.resolve(ctx, child, isDir)
+		if err != nil {
+			fs.CountError(ctx, err)
+			fs.Debugf(f, "posixmeta: cannot resolve %q while pinning child metadata: %v", child, err)
+			continue
+		}
+		if own != nil && own.Symlink != "" {
+			continue
+		}
+		ownHasMode := own != nil && own.Mode != ""
+		ownHasUID := own != nil && own.UID != nil
+		ownHasGID := own != nil && own.GID != nil
+
+		// Start from the child's own resolution so its uid/gid overrides, btime
+		// or symlink target are never dropped by the wholesale sidecar write.
+		desired := cur
+		if f.opt.InheritParentMode && !ownHasMode {
+			pinned := old.mode
+			if !isDir {
+				pinned &= 0o666
+			}
+			if pinned != cur.mode {
+				desired.mode, desired.hasMode = pinned, true
+			}
+		}
+		if f.opt.InheritParentOwner {
+			if !ownHasUID && old.uid != cur.uid {
+				desired.uid, desired.hasUID = old.uid, true
+			}
+			if !ownHasGID && old.gid != cur.gid {
+				desired.gid, desired.hasGID = old.gid, true
+			}
+		}
+		// The sparse form of desired both applies the pin and drops the fields
+		// the new baseline now supplies, so a single comparison with what is
+		// stored decides between rewriting, deleting and leaving it alone.
+		sc := f.buildSparseSidecar(ctx, child, isDir, desired)
+		if sameSidecar(sc, own) {
+			continue
+		}
+		if err := f.scheduleSidecarUpdate(ctx, child, sc); err != nil {
+			fs.CountError(ctx, err)
+			fs.Debugf(f, "posixmeta: cannot pin metadata of %q: %v", child, err)
+		}
+	}
 }
 
 // scheduleSidecarUpdate queues (or, when writeback_delay is zero, applies) a
@@ -2842,7 +3013,7 @@ func (d *posixDirectory) SetMetadata(ctx context.Context, meta fs.Metadata) erro
 		return err
 	}
 
-	oldUID, oldHasUID, oldGID, oldHasGID := cur.uid, cur.hasUID, cur.gid, cur.hasGID
+	old := cur
 
 	touched, passthrough, err := applyPOSIXAttrs(&cur, meta, false)
 	if err != nil {
@@ -2853,10 +3024,17 @@ func (d *posixDirectory) SetMetadata(ctx context.Context, meta fs.Metadata) erro
 		if err := d.f.scheduleSidecarUpdate(ctx, remote, sc); err != nil {
 			return err
 		}
-		// Only an ownership change alters what descendants inherit, so avoid
-		// throwing the whole subtree's cache away for a plain chmod.
-		if cur.uid != oldUID || cur.hasUID != oldHasUID || cur.gid != oldGID || cur.hasGID != oldHasGID {
+		// Only an ownership change (or a mode change when descendants inherit
+		// it) alters what descendants resolve to, so avoid throwing the whole
+		// subtree's cache away for an unrelated update.
+		ownerChanged := d.f.opt.InheritParentOwner && (cur.uid != old.uid || cur.hasUID != old.hasUID || cur.gid != old.gid || cur.hasGID != old.hasGID)
+		modeChanged := d.f.opt.InheritParentMode && (cur.mode != old.mode || cur.hasMode != old.hasMode)
+		if ownerChanged || modeChanged {
 			d.f.invalidateSubtree(remote)
+			// Freezing the current children first makes a directory chmod/chown
+			// set the default for entries created afterwards, like a local
+			// filesystem, instead of silently rewriting what is already inside.
+			d.f.pinChildAttrs(ctx, remote, old)
 		}
 	}
 
@@ -3049,6 +3227,27 @@ func ancestorDirs(remote string) []string {
 		cur = next
 	}
 	return out
+}
+
+// sameSidecar reports whether a and b hold the same overrides, so callers can
+// skip a write that would change nothing. The schema version records the
+// document layout rather than an attribute and is ignored here.
+func sameSidecar(a, b *sidecarData) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Mode != b.Mode || a.Symlink != b.Symlink || a.BTime != b.BTime {
+		return false
+	}
+	return sameUint32Ptr(a.UID, b.UID) && sameUint32Ptr(a.GID, b.GID)
+}
+
+// sameUint32Ptr compares two optional sidecar values.
+func sameUint32Ptr(a, b *uint32) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func cloneSidecar(sc *sidecarData) *sidecarData {

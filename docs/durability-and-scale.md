@@ -98,7 +98,8 @@ Forwarded to the wrapped backend, with sidecar bookkeeping around them:
 | `map_max_bytes` | `8M` | `dir` layout only: accepted size of one directory map; larger maps are treated as corrupt (`0` = unlimited). |
 
 Existing options (`cache_ttl`, `cache_max_entries`, `cache_max_size`,
-`writeback_delay`, `inherit_parent_owner`, `hide_sidecars`, ...) keep their
+`writeback_delay`, `inherit_parent_owner`, `inherit_parent_mode`,
+`hide_sidecars`, ...) keep their
 meaning and defaults.
 
 ## 3. Residual limitations (known and accepted)
@@ -129,10 +130,17 @@ the affected paths log and/or count errors.
    name would bypass the "reject writes to a sidecar path" guard (a
    `.posixmeta.x.txt.<hash>.partial` payload would be staged and then renamed
    onto a sidecar). Atomicity of the payload stays the wrapped backend's job.
-5. **Ancestor-owner lookups still walk the tree on a cold cache.** Each level is
-   one sidecar read (404 included), cached as absent for `cache_ttl`. Deep trees
-   pay per level again after each TTL expiry. *Workaround:* raise `cache_ttl`
-   and `cache_max_entries` so the hot ancestor set stays resident.
+5. **Ancestor lookups still walk the tree on a cold cache.** Each level is one
+   sidecar read (404 included), cached as absent for `cache_ttl`. Deep trees pay
+   per level again after each TTL expiry. With `inherit_parent_mode` a mode
+   resolution costs the same ancestor walk as the owner lookup (both are served
+   from the sidecar cache after listing priming). Inheritance is a *snapshot*: a
+   directory `chmod`/`chown` freezes its existing direct children at their
+   previous value instead of letting them follow, so a tree is retargeted with
+   `chmod -R`/`chown -R` (see residual 18).
+   *Workaround:* raise `cache_ttl` and `cache_max_entries` so the hot ancestor
+   set stays resident; `chmod` the directory first when a whole tree must share
+   one mode.
 6. **Recursive metadata enumeration costs one sidecar lookup per entry.**
    `ListR` deliberately does **not** prime the cache: a negative prime from a
    batched walk can be wrong (a backend may split one directory across callback
@@ -191,6 +199,19 @@ the affected paths log and/or count errors.
     `--vfs-write-back 0` (upload on close, as
     `docs/mount-pcloud-crypt-posixmeta.md` does) or wait out the delay before
     unmounting.
+18. **A `chmod`/`chown` of a directory with many children costs one listing plus
+    one write per changed child.** `pinChildAttrs` lists the directory and
+    records the previous value of each direct child, so the syscall blocks for
+    the duration of a remote listing and the writeback queue grows by the number
+    of children whose value would otherwise move (`sidecar_layout = dir` folds
+    them into one map write). A child whose frozen value equals the directory's
+    *new* value stays sparse (sparseness invariant) and therefore follows a
+    later parent change again; a true "pinned" marker would need a schema
+    change. The same pass deletes an override the change made redundant (no
+    sidecar object, no map key), so a `chmod`/`chown` cannot leave no-op
+    metadata behind. *Workaround:* prefer `sidecar_layout = dir` for trees that
+    are routinely `chmod`/`chown`ed, and remember that retargeting a populated
+    tree is explicit (`chmod -R`/`chown -R`).
 
 
 ## 4. Operating a long-lived mount
@@ -205,6 +226,7 @@ remote = pcloud_crypt:
 default_file_mode = 0644
 default_dir_mode = 0755
 inherit_parent_owner = true
+inherit_parent_mode = true
 sidecar_prefix = .posixmeta
 proxy_links = true
 hide_sidecars = true

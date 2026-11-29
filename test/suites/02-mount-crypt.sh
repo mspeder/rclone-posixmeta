@@ -26,14 +26,36 @@ _mount_start() {
 		"$@"
 }
 
+# _mount_mode_is <path> <octal-mode> — stat(1) mode predicate for pm_wait_for.
+_mount_mode_is() {
+	[[ $(stat -c '%a' "$1" 2>/dev/null) == "$2" ]]
+}
+
+# _enc_sidecar_exists <dir> <entry> — true when the plaintext sidecar object of
+# <entry> exists under the crypt remote. Sidecars are hidden from the posixmeta
+# remote, so the wrapped crypt remote is the only way to observe them. Only for
+# tests using the crypt config of _mount_setup (not pm_write_local_config, whose
+# raw store already holds plaintext names).
+_enc_sidecar_exists() {
+	pm lsjson "enc_store:$1" 2>/dev/null |
+		jq -e --arg n ".posixmeta.$2" 'any(.[]; .Name == $n)' >/dev/null
+}
+
+_enc_sidecar_missing() {
+	! _enc_sidecar_exists "$1" "$2"
+}
+
 test_mount_roundtrip_metadata_inheritance_and_encryption() {
 	_mount_setup
 
-	# Directory owned by another user, plus an entry copied outside the
-	# mount. The chown happens after the writes below so the kernel
-	# permission check (--metadata-permissions) still lets the mounting
-	# user create the file it owns.
+	# Directory owned by another user, plus an entry copied outside the mount.
+	# The ownership is recorded before anything exists inside it, and its 0777
+	# mode keeps it writable for the mounting user under --metadata-permissions
+	# (a 0755 directory owned by 1050 would reject the write below). Entries
+	# written afterwards inherit the owner; a chown of a populated directory
+	# would freeze the children it already has instead.
 	pm mkdir pm:secret_dir
+	pm backend setmeta pm: secret_dir -o uid=1050 -o gid=1060 -o mode=0777 >/dev/null
 	printf 'legacy payload\n' >"$PM_IN/legacy.txt"
 	pm copyto "$PM_IN/legacy.txt" pm:secret_dir/legacy.txt
 
@@ -45,13 +67,7 @@ test_mount_roundtrip_metadata_inheritance_and_encryption() {
 	# wait for it before the CLI rewrites the same sidecar below.
 	pm_wait_meta pm:secret_dir notes.txt uid "$(id -u)" 10
 
-	pm backend setmeta pm: secret_dir -o uid=1050 -o gid=1060 >/dev/null
-
-	# The directory chown above happened after the write, so the sparse
-	# creator sidecar was skipped (uid/gid equalled the inherited values at
-	# that time). Record the creator explicitly to keep asserting it.
 	pm backend setmeta pm: secret_dir/notes.txt \
-		-o uid="$(id -u)" -o gid="$(id -g)" \
 		-o mode=0600 -o btime=2026-11-22T08:00:00Z >/dev/null
 
 	# The mount must expose plaintext data and hide the sidecar.
@@ -69,7 +85,7 @@ test_mount_roundtrip_metadata_inheritance_and_encryption() {
 	pm_assert_eq "2026-11-22T08:00:00Z" "$(pm_meta_of pm:secret_dir notes.txt btime)" "btime"
 	pm_assert_eq "1050" "$(pm_meta_of pm:secret_dir legacy.txt uid)" "inherited uid"
 	pm_assert_eq "1060" "$(pm_meta_of pm:secret_dir legacy.txt gid)" "inherited gid"
-	pm_assert_eq "0755" "$(pm_meta_of pm: secret_dir mode)" "directory default mode"
+	pm_assert_eq "0777" "$(pm_meta_of pm: secret_dir mode)" "directory mode"
 
 	# Raw storage must be encrypted: no plaintext names, no sidecar suffix.
 	pm_assert_raw_has_no_plaintext notes
@@ -252,9 +268,11 @@ test_mount_getattr_reflects_sidecar_metadata() {
 	_mount_setup
 
 	pm mkdir pm:proj
+	# The directory is owned before its content exists: a chown of a populated
+	# directory freezes the children it already has.
+	pm backend setmeta pm: proj -o mode=0755 -o uid=1051 -o gid=1052 >/dev/null
 	printf 'payload\n' >"$PM_IN/pre.txt"
 	pm copyto "$PM_IN/pre.txt" pm:proj/pre.txt
-	pm backend setmeta pm: proj -o mode=0755 -o uid=1051 -o gid=1052 >/dev/null
 	pm backend setmeta pm: proj/pre.txt -o mode=0600 >/dev/null
 
 	_mount_start
@@ -562,10 +580,12 @@ test_mount_create_records_creating_process() {
 	# Parent directory owned by "another user" before the mount starts, so
 	# the mount resolves (and caches) the inherited owner. Its 0777 mode
 	# keeps it writable for the mounting user under --metadata-permissions.
+	# The copy happens after the chown: a chown of a populated directory
+	# freezes the children it already has, and this entry must inherit.
 	pm mkdir pm:test
+	pm backend setmeta pm: test -o uid=$duid -o gid=$dgid -o mode=0777 >/dev/null
 	printf 'legacy payload\n' >"$PM_IN/legacy.txt"
 	pm copyto "$PM_IN/legacy.txt" pm:test/legacy.txt
-	pm backend setmeta pm: test -o uid=$duid -o gid=$dgid -o mode=0777 >/dev/null
 
 	_mount_start
 
@@ -855,3 +875,76 @@ test_mount_dir_layout_roundtrip() {
 
 	pm_mount_stop "$PM_MNT"
 }
+
+# inherit_parent_mode through FUSE: files report the parent directory's mode
+# masked to 0666, a mode matching the inherited value leaves no sidecar, and a
+# parent chmod through the mount freezes the existing children at their current
+# mode (the new mode only covers entries created afterwards).
+test_mount_inherit_parent_mode() {
+	PM_CFG_OPTS[inherit_parent_mode]=true
+	PM_CFG_OPTS[default_uid]=$(id -u)
+	PM_CFG_OPTS[default_gid]=$(id -g)
+	_mount_setup
+
+	_mount_start
+
+	mkdir "$PM_MNT/proj"
+	chmod 0750 "$PM_MNT/proj"
+	pm_wait_meta pm: proj mode "0750" 10
+
+	printf 'payload\n' >"$PM_MNT/proj/notes.txt"
+	pm_wait_entry pm:proj notes.txt
+	# Created with the caller's umask (0644), which differs from the inherited
+	# 0640, so the create records its mode.
+	pm_wait_meta pm:proj notes.txt mode "0644" 10
+	pm_wait_for 10 _mount_mode_is "$PM_MNT/proj/notes.txt" 644
+
+	# Reverting the file to the inherited mode through the mount must make it
+	# sparse again and report the inherited value.
+	chmod 0640 "$PM_MNT/proj/notes.txt"
+	pm_wait_for 10 _mount_mode_is "$PM_MNT/proj/notes.txt" 640
+	pm_wait_meta pm:proj notes.txt mode "0640" 10
+	pm_wait_for 10 _enc_sidecar_missing proj notes.txt
+
+	# A parent chmod freezes the sparse child at its current mode, through the
+	# mount and the backend: notes.txt keeps 0640 (0750 & 0666), it does not
+	# become 0600 as it would if it followed the parent silently.
+	chmod 0710 "$PM_MNT/proj"
+	pm_wait_for 10 _mount_mode_is "$PM_MNT/proj/notes.txt" 640
+	pm_wait_meta pm:proj notes.txt mode "0640" 10
+	pm_wait_for 10 _enc_sidecar_exists proj notes.txt
+	pm_assert_json "$(pm cat "enc_store:proj/.posixmeta.notes.txt")" '.mode' "0640" "existing file pinned by the parent chmod"
+
+	# A pinned entry also ignores a second parent chmod.
+	pm backend setmeta pm: proj -o mode=0700 >/dev/null
+	pm_wait_meta pm:proj notes.txt mode "0640" 10
+
+	# The new mode is the default for entries created afterwards: a file whose
+	# mode matches it needs no sidecar (its value equals what it inherits).
+	printf 'after\n' >"$PM_MNT/proj/after.txt"
+	pm_wait_entry pm:proj after.txt
+	chmod 0600 "$PM_MNT/proj/after.txt"
+	pm_wait_for 10 _mount_mode_is "$PM_MNT/proj/after.txt" 600
+	pm_wait_meta pm:proj after.txt mode "0600" 10
+	pm_wait_for 10 _enc_sidecar_missing proj after.txt
+
+	# A parent chmod that makes a recorded mode the inherited one drops the
+	# child's sidecar instead of leaving a no-op override behind. The mount may
+	# still serve its cached attributes, so the check goes through the backend.
+	mkdir "$PM_MNT/sync"
+	chmod 0750 "$PM_MNT/sync"
+	pm_wait_meta pm: sync mode "0750" 10
+	printf 'redundant\n' >"$PM_MNT/sync/redundant.txt"
+	pm_wait_entry pm:sync redundant.txt
+	chmod 0600 "$PM_MNT/sync/redundant.txt"
+	pm_wait_for 10 _enc_sidecar_exists sync redundant.txt
+	# 0700 makes 0600 what the child inherits: its override says nothing.
+	pm backend setmeta pm: sync -o mode=0700 >/dev/null
+	pm_wait_for 10 _enc_sidecar_missing sync redundant.txt
+	pm_assert_eq "0600" "$(pm_meta_of pm:sync redundant.txt mode)" "redundant override resolved from the parent"
+
+	pm_assert_mount_has_no_sidecars "$PM_MNT"
+
+	pm_mount_stop "$PM_MNT"
+}
+

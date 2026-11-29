@@ -115,7 +115,7 @@ This occurs because rclone's embedded `docs/data` overview lookup table is gener
 Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the following invariants:
 
 1. **Sparse Sidecars Only (`sidecar_layout = sparse`, the default):**
-   * A `<dir>/.posixmeta.<entry>` file must **only** be written when at least one attribute (`mode`, `uid`, `gid`, `symlink`, `btime`) differs from the effective default (`default_file_mode` / `default_dir_mode`, `default_uid` / `default_gid`, or inherited ancestor `uid`/`gid` when `inherit_parent_owner = true`).
+   * A `<dir>/.posixmeta.<entry>` file must **only** be written when at least one attribute (`mode`, `uid`, `gid`, `symlink`, `btime`) differs from the effective default (`default_file_mode` / `default_dir_mode`, the inherited parent-directory mode when `inherit_parent_mode = true`, `default_uid` / `default_gid`, or inherited ancestor `uid`/`gid` when `inherit_parent_owner = true`).
    * If an update reverts all attributes back to defaults/inherited values, `buildSparseSidecar` returns `nil` and the sidecar must be deleted from the wrapped remote.
 2. **Zero `atime` / `ctime` Write Churn:**
    * Never persist `atime` or `ctime` into `.posixmeta` sidecars; `SetMetadata` explicitly ignores them so file reads do not trigger remote sidecar uploads.
@@ -195,11 +195,17 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
      `default_*_mode` remains the resolved mode (and the sparseness baseline)
      for entries without metadata: `rclone copy`/`sync`, other clients,
      pre-existing trees. With `umask 022` a create therefore still writes no
-     sidecar, because the stamped mode equals the default.
+     sidecar, because the stamped mode equals the default. With
+     `inherit_parent_mode = true` that baseline is the parent directory's mode
+     instead (`default_file_mode` is then unused), and a create keeps its
+     stamped mode only while it equals the inherited value (invariant 12).
    * `inherit_parent_owner` therefore applies to entries without recorded
      credentials: `rclone copy`/`sync`, objects written before the flag existed,
      and entries whose owner was written through the mount are unaffected by a
-     later directory `chown`.
+     later directory `chown`. A directory `chown` **freezes** its existing direct
+     children at their current owner (invariant 12), so the recorded owner is the
+     default for entries created afterwards and an existing tree is retargeted
+     explicitly with `chown -R`.
    * `posixmeta` implements `RequiresMetadataPush() bool` returning true, so a
      mount without the flag fails fast with an actionable error instead of
      silently ignoring sidecars.
@@ -302,6 +308,53 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
      `List`/`ListR`/`NewObject` synthesise the `<name>.rclonelink` object from
      it. `sparse` remains the default; do not change it.
    * Design notes and residuals: `docs/adr/0010-per-directory-aggregate-sidecars.md`.
+12. **Optional parent-directory mode inheritance (`inherit_parent_mode`, default `false`):**
+   * An entry **without its own recorded mode** resolves from its nearest ancestor
+     directory that records one: a **directory** takes that mode verbatim
+     (`setuid`/`setgid`/`sticky` included), a **regular file** takes it masked
+     with `0666` (execute and special bits removed: `0755` → `0644`). The chain
+     is transitive, bottoms out at `default_dir_mode` (the root's own default)
+     and uses the same base-relative ancestor set as `inheritedOwner`
+     (`docs/adr/0012-inherit-parent-mode.md`).
+   * `default_file_mode` is **unused** while the option is on (it stays parsed,
+     validated and effective when the option is off); a top-level file is
+     `default_dir_mode & 0666`. Do not "fix" that by falling back to
+     `default_file_mode`, which would break the transitivity the option exists
+     for.
+   * The inherited value is also the sparse baseline: `resolve` uses it as the
+     entry's mode and `buildSparseSidecar` drops `mode` when it matches, so an
+     entry only records a mode when it differs from what it would inherit.
+   * **Inheritance is a snapshot, not a live policy.** When a directory's own
+     `mode` changes (and, for `inherit_parent_owner`, its `uid`/`gid`),
+     `pinChildAttrs` lists its **direct children** and writes each child's
+     *pre-change* resolved value for the attributes the child does not record
+     itself, so `chmod dir` stays local like on ext4 and the new mode/owner is
+     only the default for entries created afterwards. One level is enough (a
+     pinned child directory is the baseline for its own children), the desired
+     value must start from the child's `resolve()` result (never a fresh
+     `resolvedMeta`, which would drop a recorded `uid`/`gid`, `btime` or
+     `symlink`), link entries are skipped, and pin failures are counted and
+     logged instead of failing the already-successful directory update. In
+     `dir` layout the pin is a single map write; in `sparse` layout it is one
+     sidecar per changed child, so `chmod -R` costs O(entries). The same pass
+     keeps sparseness: an override the change made equal to the inherited value
+     is **deleted** (sidecar object, or the child's map key) instead of being
+     left as a no-op entry, while a sidecar that still records something else
+     is rewritten without the redundant field. Nothing is written when the pin
+     and that cleanup leave the stored sidecar unchanged.
+   * `pinChildAttrs` is driven by `posixDirectory.SetMetadata` only, and only
+     when the option that inherits the changed attribute is on.
+   * `defaultMode` must never use the entry's *own* sidecar as its baseline (the
+     root's sidecar included), or a reverted override could never be deleted.
+     A directory `chmod` invalidates the cached subtree when the option is on.
+   * Layout-agnostic: no schema change; both `sparse` sidecars and `dir` maps go
+     through `getSidecarAbs`. Covered by `TestDefaultModeInheritsParentMode`,
+     `TestBuildSparseSidecarInheritsParentMode`, `TestResolveInheritsParentMode`,
+     `TestChmodDirPinsChildAttrs`, `TestChownDirPinsChildAttrs`,
+     `TestDirLayoutInheritsParentMode`, `test_cli_inherit_parent_mode*`,
+     `test_cli_inherit_parent_owner_freezes_children`,
+     `test_cli_dir_layout_inherit_parent_mode` and
+     `test_mount_inherit_parent_mode`.
 
 ## 4. Automated Verification Procedures
 
@@ -476,7 +529,9 @@ test "$(cat "$MNT/secret_dir/notes.txt")" = "encrypted payload"
 #    reported permissions (--metadata-permissions, on by default with
 #    --metadata-push), so the directory stays world-writable: a 0755 directory
 #    owned by 1050 would make every later write below fail with EACCES.
-#    notes.txt keeps its sparse creator stamp, so it now inherits 1050/1060.
+#    Inheritance is a snapshot: notes.txt already exists, so this chown freezes
+#    it at its previous owner and only the entry created below inherits
+#    1050/1060.
 ./rclone-posixmeta --config "$CONF" backend setmeta pm_crypt: secret_dir \
   -o uid=1050 \
   -o gid=1060 \
@@ -484,12 +539,18 @@ test "$(cat "$MNT/secret_dir/notes.txt")" = "encrypted payload"
 
 sleep 1
 
+# 5b. A file created after the chown carries no recorded owner and therefore
+#     inherits the directory's.
+printf "inherited payload\n" > "$MNT/secret_dir/inherited.txt"
+sleep 1
+
 META_JSON=$(./rclone-posixmeta --config "$CONF" lsjson --metadata pm_crypt:secret_dir)
 echo "$META_JSON" | grep -q '"Name":"notes.txt"'
 echo "$META_JSON" | grep -q '"mode":"0600"'
+echo "$META_JSON" | grep -q '"btime":"2026-11-22T08:00:00Z"'
+echo "$META_JSON" | grep -q '"Name":"inherited.txt"'
 echo "$META_JSON" | grep -q '"uid":"1050"'
 echo "$META_JSON" | grep -q '"gid":"1060"'
-echo "$META_JSON" | grep -q '"btime":"2026-11-22T08:00:00Z"'
 
 # 6. Verify at-rest encryption on raw storage (no plaintext filenames or sidecar suffixes)
 if find "$RAW" \( -name '*notes*' -o -name '.posixmeta' -o -name '.posixmeta.*' \) | grep -q .; then
@@ -623,9 +684,13 @@ Known limitations:
   or another client carry no creator: they still resolve to
   `default_file_mode`/`default_dir_mode` and never propagate `S_ISGID`.
 * An entry created while its owner already equalled the inherited value and
-  whose mode equalled the default stays sparse and therefore still follows a
-  later `chown`/`chmod` policy change of an ancestor directory; only entries
-  with their own sidecar keep their recorded values.
+  whose mode equalled the default stays sparse. When an ancestor directory is
+  later `chown`ed/`chmod`ed, the freeze cannot record that entry (its value
+  equals the *new* baseline, so sparseness keeps it out), and it follows a
+  further change of that ancestor. Only entries whose frozen value differs get
+  a sidecar. Everything else is frozen by `pinChildAttrs` on the directory
+  `chmod`/`chown` itself (invariant 12), so `chmod -R`/`chown -R` remains the
+  explicit way to retarget a tree.
 * Metadata changed by another process is invisible until `cache_ttl` expires
   in the mount process (same as any backend cache), so a `backend setmeta`
   `chown`/`chmod` is enforced only once the mount refreshes its cached attrs.
@@ -691,6 +756,7 @@ Uses the upstream `.rclonelink` model (design A in
   default_file_mode = 0644
   default_dir_mode = 0755
   inherit_parent_owner = true
+  inherit_parent_mode = true
   sidecar_prefix = .posixmeta
   hide_sidecars = true
   cache_ttl = 5m

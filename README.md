@@ -45,11 +45,26 @@ to the directory owner, and the mode is the one the kernel asked for (already
 masked by the caller's umask), so `mkdir -m 0700` and `umask 077` behave as on
 ext4. A `setgid` directory forces its group and copies `S_ISGID` onto new
 subdirectories (never onto files), so a setgid tree keeps its group all the way
-down. Modes equal to `default_file_mode`/`default_dir_mode` still write no
-sidecar. See
+down. Modes equal to the entry's resolved default (or to its inherited parent
+mode with `inherit_parent_mode`) still write no sidecar. See
 [`docs/adr/0005-create-ownership-from-fuse-request.md`](docs/adr/0005-create-ownership-from-fuse-request.md)
 and
 [`docs/adr/0011-create-mode-from-fuse-request.md`](docs/adr/0011-create-mode-from-fuse-request.md).
+
+Modes can also be inherited instead of being flat: with
+`inherit_parent_mode = true` a directory that carries no `chmod` of its own
+reports its nearest ancestor directory's mode verbatim (setuid/setgid/sticky
+included) and a file reports that mode masked to `0666`. One `chmod 0750 dir`
+therefore makes every later `rclone copy`-written child `0640` with no sidecar
+per child. The inheritance is a snapshot: changing a directory's mode (or, with
+`inherit_parent_owner`, its owner) freezes its existing direct children at the
+value they already had, exactly like `chmod`/`chown` on a local directory, so
+retargeting an existing tree is an explicit `chmod -R`/`chown -R`. An override
+that such a change makes equal to the newly inherited value is removed again, so
+no sidecar is left behind overriding nothing.
+`default_file_mode` is unused in that mode and the chain bottoms out at
+`default_dir_mode`. See
+[`docs/adr/0012-inherit-parent-mode.md`](docs/adr/0012-inherit-parent-mode.md).
 
 With `--metadata-push` the kernel also *enforces* the reported ownership: path
 traversal, reads and writes use the `mode`/`uid`/`gid` from the sidecars, so

@@ -297,10 +297,13 @@ test_cli_dir_layout_one_map_per_directory() {
 	PM_CFG_OPTS[sidecar_layout]=dir
 	_cli_setup
 	_cli_make_file a.txt
-	_cli_make_file dir/b.txt
+	pm mkdir pm:dir
 	pm backend setmeta pm: a.txt -o mode=0700 >/dev/null
-	pm backend setmeta pm: dir/b.txt -o mode=0600 >/dev/null
+	# The directory gets its owner before it has content: a chown of a populated
+	# directory freezes its existing children instead of retargeting them.
 	pm backend setmeta pm: dir -o uid=2001 -o gid=2002 >/dev/null
+	_cli_make_file dir/b.txt
+	pm backend setmeta pm: dir/b.txt -o mode=0600 >/dev/null
 
 	pm_assert_file "$(pm_dir_map_path '')"
 	pm_assert_file "$(pm_dir_map_path dir)"
@@ -398,3 +401,147 @@ test_cli_dir_layout_proxy_links() {
 	pm_assert_json "$(cat "$(pm_dir_map_path '')")" '.entries | has("link.txt")' "false" "old key dropped"
 	pm_assert_eq "target/path.txt" "$(pm cat pm:renamed.rclonelink)" "target preserved across move"
 }
+
+# inherit_parent_mode derives an entry's default mode from its parent directory:
+# a file takes the parent mode masked to 0666 (execute and special bits
+# removed), a directory takes it verbatim, and an entry matching the inherited
+# value stays sparse. Inheritance is a snapshot: a parent chmod freezes the
+# entries it already has and only becomes the default for new ones.
+test_cli_inherit_parent_mode() {
+	PM_CFG_OPTS[inherit_parent_mode]=true
+	_cli_setup
+
+	pm mkdir pm:proj >/dev/null
+	pm backend setmeta pm: proj -o mode=0750 >/dev/null
+	pm_assert_json "$(pm_sidecar_json proj)" '.mode' "0750" "directory mode recorded"
+
+	# Files: 0750 & 0666 = 0640, and no sidecar is needed.
+	_cli_make_file proj/inherited.txt
+	pm_assert_no_file "$(pm_sidecar_path proj/inherited.txt)"
+	pm_assert_eq "0640" "$(pm_meta_of pm:proj inherited.txt mode)" "inherited file mode"
+
+	# Directories: an exact copy of the parent mode, still sparse.
+	pm mkdir pm:proj/sub >/dev/null
+	pm_assert_no_file "$(pm_sidecar_path proj/sub)"
+	pm_assert_eq "0750" "$(pm_meta_of pm:proj sub mode)" "inherited directory mode"
+
+	# Inheritance is transitive through directories without a sidecar.
+	_cli_make_file proj/sub/deep.txt
+	pm_assert_no_file "$(pm_sidecar_path proj/sub/deep.txt)"
+	pm_assert_eq "0640" "$(pm_meta_of pm:proj/sub deep.txt mode)" "transitive file mode"
+
+	# A distinct mode is recorded; reverting to the inherited value drops the
+	# sidecar again.
+	pm backend setmeta pm: proj/inherited.txt -o mode=0600 >/dev/null
+	pm_assert_json "$(pm_sidecar_json proj/inherited.txt)" '.mode' "0600" "override recorded"
+	pm backend setmeta pm: proj/inherited.txt -o mode=0640 >/dev/null
+	pm_assert_no_file "$(pm_sidecar_path proj/inherited.txt)"
+
+	# A parent chmod that makes a recorded mode the inherited one drops that
+	# sidecar: it no longer overrides anything, so it must not linger.
+	pm mkdir pm:sync >/dev/null
+	pm backend setmeta pm: sync -o mode=0750 >/dev/null
+	_cli_make_file sync/redundant.txt
+	pm backend setmeta pm: sync/redundant.txt -o mode=0644 >/dev/null
+	pm_assert_json "$(pm_sidecar_json sync/redundant.txt)" '.mode' "0644" "override recorded"
+	# 0755 & 0666 = 0644, i.e. exactly what the child records.
+	pm backend setmeta pm: sync -o mode=0755 >/dev/null
+	pm_assert_no_file "$(pm_sidecar_path sync/redundant.txt)"
+	pm_assert_eq "0644" "$(pm_meta_of pm:sync redundant.txt mode)" "redundant override resolved from the parent"
+
+	# A parent chmod freezes its direct children at the mode they already had
+	# (like chmod on a local directory) instead of silently rewriting them: the
+	# new mode is the default for entries created afterwards.
+	pm backend setmeta pm: proj -o mode=0710 >/dev/null
+	pm_assert_eq "0640" "$(pm_meta_of pm:proj inherited.txt mode)" "file frozen at its previous mode"
+	pm_assert_json "$(pm_sidecar_json proj/inherited.txt)" '.mode' "0640" "file mode pinned"
+	pm_assert_eq "0750" "$(pm_meta_of pm:proj sub mode)" "subdirectory frozen at its previous mode"
+	pm_assert_json "$(pm_sidecar_json proj/sub)" '.mode' "0750" "subdirectory mode pinned"
+
+	# One level is enough: the grandchild derives from the frozen subdirectory.
+	pm_assert_no_file "$(pm_sidecar_path proj/sub/deep.txt)"
+	pm_assert_eq "0640" "$(pm_meta_of pm:proj/sub deep.txt mode)" "grandchild keeps its mode"
+
+	# An entry created after the chmod uses the new mode and stays sparse.
+	_cli_make_file proj/new.txt
+	pm_assert_no_file "$(pm_sidecar_path proj/new.txt)"
+	pm_assert_eq "0600" "$(pm_meta_of pm:proj new.txt mode)" "new entry uses the new parent mode"
+}
+
+# The inheritance chain bottoms out at default_dir_mode: with no sidecar
+# anywhere the root directory is 0750, so a top-level file is 0640 and
+# default_file_mode (0644 here) is never consulted.
+test_cli_inherit_parent_mode_uses_default_dir_mode() {
+	PM_CFG_OPTS[inherit_parent_mode]=true
+	PM_CFG_OPTS[default_dir_mode]=0750
+	_cli_setup
+	_cli_make_file top.txt
+	pm_assert_no_file "$(pm_sidecar_path top.txt)"
+	pm_assert_eq "0640" "$(pm_meta_of pm: top.txt mode)" "top-level file mode from default_dir_mode"
+}
+
+# A directory chown freezes its existing children at the owner they already
+# had (like chown on a local directory): the recorded owner is the default for
+# entries created afterwards, and retargeting a tree needs an explicit chown -R.
+test_cli_inherit_parent_owner_freezes_children() {
+	_cli_setup
+
+	pm mkdir pm:proj >/dev/null
+	pm backend setmeta pm: proj -o uid=2001 -o gid=2002 >/dev/null
+	_cli_make_file proj/inherited.txt
+	pm_assert_eq "2001" "$(pm_meta_of pm:proj inherited.txt uid)" "inherited uid"
+	pm_assert_eq "2002" "$(pm_meta_of pm:proj inherited.txt gid)" "inherited gid"
+	pm_assert_no_file "$(pm_sidecar_path proj/inherited.txt)"
+
+	pm backend setmeta pm: proj -o uid=3001 -o gid=3002 >/dev/null
+	pm_assert_eq "2001" "$(pm_meta_of pm:proj inherited.txt uid)" "child keeps its previous uid"
+	pm_assert_eq "2002" "$(pm_meta_of pm:proj inherited.txt gid)" "child keeps its previous gid"
+	pm_assert_json "$(pm_sidecar_json proj/inherited.txt)" '.uid' "2001" "previous uid pinned"
+	pm_assert_json "$(pm_sidecar_json proj/inherited.txt)" '.gid' "2002" "previous gid pinned"
+
+	_cli_make_file proj/new.txt
+	pm_assert_no_file "$(pm_sidecar_path proj/new.txt)"
+	pm_assert_eq "3001" "$(pm_meta_of pm:proj new.txt uid)" "new entry uses the new owner"
+}
+
+# The dir layout resolves the inherited mode from the same maps: the parent's
+# entry drives its children and a matching child costs no map entry.
+test_cli_dir_layout_inherit_parent_mode() {
+	PM_CFG_OPTS[sidecar_layout]=dir
+	PM_CFG_OPTS[inherit_parent_mode]=true
+	_cli_setup
+
+	pm mkdir pm:proj >/dev/null
+	pm backend setmeta pm: proj -o mode=0750 >/dev/null
+	_cli_make_file proj/inherited.txt
+
+	pm_assert_eq "0640" "$(pm_meta_of pm:proj inherited.txt mode)" "inherited file mode"
+	pm_assert_no_file "$(pm_dir_map_path proj)"
+	pm_assert_json "$(cat "$(pm_dir_map_path '')")" '.entries | has("proj")' "true" "parent entry kept"
+
+	pm backend setmeta pm: proj/inherited.txt -o mode=0600 >/dev/null
+	pm_assert_json "$(cat "$(pm_dir_map_path proj)")" '.entries["inherited.txt"].mode' "0600" "override stored in the parent map"
+	pm backend setmeta pm: proj/inherited.txt -o mode=0640 >/dev/null
+	pm_assert_no_file "$(pm_dir_map_path proj)"
+
+	# A parent chmod that makes a recorded mode the inherited one drops the key
+	# from the parent map instead of leaving a no-op override behind.
+	pm mkdir pm:sync >/dev/null
+	pm backend setmeta pm: sync -o mode=0750 >/dev/null
+	_cli_make_file sync/redundant.txt
+	pm backend setmeta pm: sync/redundant.txt -o mode=0644 >/dev/null
+	pm_assert_json "$(cat "$(pm_dir_map_path sync)")" '.entries["redundant.txt"].mode' "0644" "override stored in the parent map"
+	pm backend setmeta pm: sync -o mode=0755 >/dev/null
+	pm_assert_no_file "$(pm_dir_map_path sync)"
+	pm_assert_eq "0644" "$(pm_meta_of pm:sync redundant.txt mode)" "redundant override resolved from the parent"
+
+	# A parent chmod pins the sparse child in the same per-directory map, and
+	# the new mode only covers entries created afterwards.
+	pm backend setmeta pm: proj -o mode=0710 >/dev/null
+	pm_assert_json "$(cat "$(pm_dir_map_path proj)")" '.entries["inherited.txt"].mode' "0640" "child frozen by the parent chmod"
+	pm_assert_eq "0640" "$(pm_meta_of pm:proj inherited.txt mode)" "frozen mode reported"
+	_cli_make_file proj/new.txt
+	pm_assert_json "$(cat "$(pm_dir_map_path proj)")" '.entries | has("new.txt")' "false" "new entry stays sparse"
+	pm_assert_eq "0600" "$(pm_meta_of pm:proj new.txt mode)" "new entry uses the new parent mode"
+}
+

@@ -196,9 +196,51 @@ directory has the setgid bit) and the kernel-provided mode (already masked by th
 caller's umask), with `S_ISGID` inherited onto new subdirectories only, so a file
 created inside a directory owned by another user belongs to its creator and a
 setgid tree keeps its group all the way down (`mkdir -m` and `umask` behave like
-ext4). Modes equal to `default_file_mode`/`default_dir_mode` still write no
-sidecar. See `docs/adr/0005-create-ownership-from-fuse-request.md` and
+ext4). Modes equal to the entry's resolved default (or to its inherited parent
+mode with `inherit_parent_mode`) still write no sidecar. See
+`docs/adr/0005-create-ownership-from-fuse-request.md` and
 `docs/adr/0011-create-mode-from-fuse-request.md`.
+
+## Parent-directory mode inheritance
+
+Set `PM_CFG_OPTS[inherit_parent_mode]=true` to derive an entry's mode from its
+parent directory instead of the flat defaults: a directory without a sidecar
+reports the nearest ancestor directory's recorded mode verbatim (setgid
+included), a file reports it masked to `0666` (`0755` → `0644`, `0750` → `0640`,
+`0710` → `0600`), and matching entries stay sparse. `default_file_mode` is unused
+in that mode; `default_dir_mode` is the chain base (`0755` → a top-level file is
+`0644`).
+
+Inheritance is a **snapshot**: a directory `chmod` (and, with
+`inherit_parent_owner`, a directory `chown`) freezes its existing direct children
+at the value they already had, exactly like a local filesystem, so the new mode
+or owner is only the default for entries created afterwards. Retargeting an
+existing tree is an explicit `chmod -R`/`chown -R`. Tests that assert inheritance
+must therefore write the child *after* the parent's `chmod`/`chown`. The freeze
+also keeps the tree sparse: an override the change made equal to the newly
+inherited value is deleted (sidecar object or parent-map key), so the child is
+resolved — and pinned nowhere — from its parent again.
+
+Covered by `test_cli_inherit_parent_mode` (inherited file/dir modes, transitive
+gap, override and revert, a parent `chmod` deleting an override it made
+redundant, parent `chmod` freezing the children and leaving the
+grandchild to the frozen subdirectory, new entries using the new mode),
+`test_cli_inherit_parent_mode_uses_default_dir_mode` (`default_dir_mode` as the
+chain base, `default_file_mode` ignored),
+`test_cli_inherit_parent_owner_freezes_children` (same freeze for `uid`/`gid`),
+`test_cli_dir_layout_inherit_parent_mode` (same rules in the aggregate layout,
+the freeze landing in the parent's map and a redundant key being dropped),
+`test_mount_inherit_parent_mode` (FUSE `getattr` shows the frozen mode after a
+parent `chmod`, the pinned sidecar object exists under the crypt remote, a
+later entry uses the new mode and a redundant override is removed) and the Go
+tests `TestDefaultModeInheritsParentMode`,
+`TestBuildSparseSidecarInheritsParentMode`, `TestResolveInheritsParentMode`,
+`TestChmodDirPinsChildAttrs`, `TestChownDirPinsChildAttrs`,
+`TestChmodDirDropsRedundantChildSidecar`,
+`TestChmodDirDropsRedundantModeKeepsBTime`,
+`TestChownDirDropsRedundantChildSidecar`, `TestDirLayoutInheritsParentMode` and
+`TestDirLayoutChmodDirDropsRedundantChildKey`. See
+`docs/adr/0012-inherit-parent-mode.md`.
 
 Covered by `test_mount_chmod_via_fuse_is_forwarded`,
 `test_mount_chown_via_fuse_is_forwarded`,

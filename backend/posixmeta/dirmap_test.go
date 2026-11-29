@@ -131,10 +131,12 @@ func TestDirLayoutStoresOneMapPerDirectory(t *testing.T) {
 	ctx := context.Background()
 	f, rawDir := dirLayoutFs(t, nil)
 	putFileForTest(t, f, "a.txt", "a")
-	putFileForTest(t, f, "dir/b.txt", "b")
 	setmetaForTest(t, f, "a.txt", "mode", "0700")
-	setmetaForTest(t, f, "dir/b.txt", "mode", "0600")
+	// The directory gains its owner before its child exists, so the child is a
+	// sparse entry that inherits it (a later chown would freeze the child).
 	setmetaForTest(t, f, "dir", "uid", "2001", "gid", "2002")
+	putFileForTest(t, f, "dir/b.txt", "b")
+	setmetaForTest(t, f, "dir/b.txt", "mode", "0600")
 
 	rootDoc := readMapDoc(t, rawDir, "")
 	if rootDoc.Version != mapSchemaVersion {
@@ -269,10 +271,14 @@ func TestDirLayoutChildNeverWritesOwnSidecar(t *testing.T) {
 func TestDirLayoutMoveRemoveRmdirKeepMaps(t *testing.T) {
 	ctx := context.Background()
 	f, rawDir := dirLayoutFs(t, nil)
+	// dir gets its owner before it has content, so its children stay sparse.
+	if err := f.Mkdir(ctx, "dir"); err != nil {
+		t.Fatalf("Mkdir dir: %v", err)
+	}
+	setmetaForTest(t, f, "dir", "uid", "6001")
 	putFileForTest(t, f, "dir/a.txt", "a")
 	putFileForTest(t, f, "dir/b.txt", "b")
 	setmetaForTest(t, f, "dir/a.txt", "mode", "0700")
-	setmetaForTest(t, f, "dir", "uid", "6001")
 
 	obj, err := f.NewObject(ctx, "dir/a.txt")
 	if err != nil {
@@ -480,10 +486,15 @@ func TestDirLayoutProxyLinks(t *testing.T) {
 func TestDirLayoutSubpathRootUsesParentMap(t *testing.T) {
 	ctx := context.Background()
 	rawDir := t.TempDir()
-	writeFile(t, filepath.Join(rawDir, "sub", "x.txt"), "x")
 	f := newTestFsAt(t, rawDir, "sub", map[string]string{"sidecar_layout": layoutDir})
 
+	// The root entry gains its metadata before it has content, so x.txt
+	// inherits it (a later change would freeze the child instead).
+	if err := os.MkdirAll(filepath.Join(rawDir, "sub"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
 	setmetaForTest(t, f, "", "mode", "0710", "uid", "5001")
+	writeFile(t, filepath.Join(rawDir, "sub", "x.txt"), "x")
 	doc := readMapDoc(t, rawDir, "")
 	requireKeys(t, doc, "sub")
 	if doc.Entries["sub"].Mode != "0710" {
@@ -617,6 +628,99 @@ func TestDirLayoutRepairDropsOrphansAndTemp(t *testing.T) {
 	requireKeys(t, readMapDoc(t, rawDir, ""), "a.txt")
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Fatalf("staging object still present: %v", err)
+	}
+}
+
+func TestDirLayoutInheritsParentMode(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, map[string]string{"inherit_parent_mode": "true"})
+	if err := f.Mkdir(ctx, "d"); err != nil {
+		t.Fatalf("Mkdir d: %v", err)
+	}
+	setmetaForTest(t, f, "d", "mode", "0750")
+	putFileForTest(t, f, "d/x.txt", "x")
+
+	// The child has no metadata of its own: it resolves from d's map entry,
+	// with the file mask applied.
+	if meta := metadataForTest(t, f, "d/x.txt"); meta["mode"] != "0640" {
+		t.Fatalf("d/x.txt metadata = %v, want mode 0640", meta)
+	}
+	// A file matching the inherited mode stays out of its own map (which is
+	// removed entirely when empty).
+	setmetaForTest(t, f, "d/x.txt", "mode", "0640")
+	if _, err := os.Stat(filepath.Join(rawDir, "d", defaultSidecarPrefix)); !os.IsNotExist(err) {
+		t.Fatalf("d must not gain a map for an inherited mode: %v", err)
+	}
+
+	// A directory chmod freezes the sparse child at its current mode, in the
+	// same per-directory map, and only covers entries created afterwards.
+	setmetaForTest(t, f, "d", "mode", "0710")
+	if meta := metadataForTest(t, f, "d/x.txt"); meta["mode"] != "0640" {
+		t.Fatalf("d/x.txt metadata after parent chmod = %v, want the pinned mode 0640", meta)
+	}
+	requireKeys(t, readMapDoc(t, rawDir, "d"), "x.txt")
+
+	putFileForTest(t, f, "d/new.txt", "y")
+	if meta := metadataForTest(t, f, "d/new.txt"); meta["mode"] != "0600" {
+		t.Fatalf("d/new.txt metadata = %v, want the new inherited mode 0600", meta)
+	}
+	requireKeys(t, readMapDoc(t, rawDir, "d"), "x.txt")
+
+	// A child's own override is never rewritten by a later parent chmod; the
+	// sparse sibling is frozen at the mode it had at that point.
+	setmetaForTest(t, f, "d/x.txt", "mode", "0604")
+	setmetaForTest(t, f, "d", "mode", "0750")
+	if meta := metadataForTest(t, f, "d/x.txt"); meta["mode"] != "0604" {
+		t.Fatalf("d/x.txt metadata after own override = %v, want mode 0604", meta)
+	}
+	requireKeys(t, readMapDoc(t, rawDir, "d"), "new.txt", "x.txt")
+}
+
+// A directory chmod that makes a child's recorded mode the inherited one drops
+// that key from the parent's map: it no longer overrides anything, and an empty
+// map is removed instead of written.
+func TestDirLayoutChmodDirDropsRedundantChildKey(t *testing.T) {
+	f, rawDir := dirLayoutFs(t, map[string]string{"inherit_parent_mode": "true"})
+	ctx := context.Background()
+	if err := f.Mkdir(ctx, "d"); err != nil {
+		t.Fatalf("Mkdir d: %v", err)
+	}
+	setmetaForTest(t, f, "d", "mode", "0750")
+	putFileForTest(t, f, "d/gone.txt", "x")
+	putFileForTest(t, f, "d/kept.txt", "x")
+	setmetaForTest(t, f, "d/gone.txt", "mode", "0644")
+	setmetaForTest(t, f, "d/kept.txt", "mode", "0600")
+	requireKeys(t, readMapDoc(t, rawDir, "d"), "gone.txt", "kept.txt")
+
+	// 0755 makes 0644 the inherited mode of d/gone.txt while d/kept.txt keeps
+	// its own 0600.
+	setmetaForTest(t, f, "d", "mode", "0755")
+
+	requireKeys(t, readMapDoc(t, rawDir, "d"), "kept.txt")
+	if meta := metadataForTest(t, f, "d/gone.txt"); meta["mode"] != "0644" {
+		t.Fatalf("d/gone.txt metadata = %v, want the inherited mode 0644", meta)
+	}
+	if meta := metadataForTest(t, f, "d/kept.txt"); meta["mode"] != "0600" {
+		t.Fatalf("d/kept.txt metadata = %v, want its own mode 0600", meta)
+	}
+
+	// Once the last override becomes redundant too, the map object goes away.
+	if err := f.Mkdir(ctx, "e"); err != nil {
+		t.Fatalf("Mkdir e: %v", err)
+	}
+	setmetaForTest(t, f, "e", "mode", "0750")
+	putFileForTest(t, f, "e/only.txt", "x")
+	setmetaForTest(t, f, "e/only.txt", "mode", "0644")
+	requireKeys(t, readMapDoc(t, rawDir, "e"), "only.txt")
+
+	// 0755 makes 0644 what e/only.txt inherits: the map holds no override any
+	// more and is removed instead of written empty.
+	setmetaForTest(t, f, "e", "mode", "0755")
+	if _, err := os.Stat(filepath.Join(rawDir, "e", defaultSidecarPrefix)); !os.IsNotExist(err) {
+		t.Fatalf("e must drop its empty map: %v", err)
+	}
+	if meta := metadataForTest(t, f, "e/only.txt"); meta["mode"] != "0644" {
+		t.Fatalf("e/only.txt metadata = %v, want the inherited mode 0644", meta)
 	}
 }
 
