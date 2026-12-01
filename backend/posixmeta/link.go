@@ -116,21 +116,35 @@ func (f *Fs) newLinkObjectFromSidecar(link sidecarLink) *posixLinkObject {
 	return f.newLinkObjectAt(link.remote, link.target, link.modTime)
 }
 
+// validateLinkTarget rejects a symlink target this backend must not store.
+//
+// The same rules apply to every way a target can enter a sidecar: a
+// `.rclonelink` upload, a proxied link created with `ln -s`, and
+// `backend setmeta -o symlink=...`/`SetMetadata`. Validating only the upload
+// path let an empty target, one containing a NUL byte, or an arbitrarily large
+// one be persisted through the metadata path (invariant 8).
+func validateLinkTarget(target string) error {
+	if target == "" {
+		return errors.New("posixmeta: empty symlink target")
+	}
+	if len(target) > maxLinkTargetSize {
+		return fmt.Errorf("posixmeta: symlink target is larger than %d bytes", maxLinkTargetSize)
+	}
+	if strings.IndexByte(target, 0) >= 0 {
+		return errors.New("posixmeta: symlink target contains a NUL byte")
+	}
+	return nil
+}
+
 // readLinkTarget reads and validates the payload of a `.rclonelink` upload.
 func readLinkTarget(in io.Reader) (string, error) {
 	raw, err := io.ReadAll(io.LimitReader(in, maxLinkTargetSize+1))
 	if err != nil {
 		return "", err
 	}
-	if len(raw) > maxLinkTargetSize {
-		return "", fmt.Errorf("posixmeta: symlink target is larger than %d bytes", maxLinkTargetSize)
-	}
 	target := string(raw)
-	if target == "" {
-		return "", errors.New("posixmeta: empty symlink target")
-	}
-	if strings.IndexByte(target, 0) >= 0 {
-		return "", errors.New("posixmeta: symlink target contains a NUL byte")
+	if err := validateLinkTarget(target); err != nil {
+		return "", err
 	}
 	return target, nil
 }
@@ -142,6 +156,9 @@ func readLinkTarget(in io.Reader) (string, error) {
 func (f *Fs) writeLinkSidecar(ctx context.Context, base, target string, meta fs.Metadata) (*sidecarData, error) {
 	if base == "" {
 		return nil, errors.New("posixmeta: invalid symlink name")
+	}
+	if err := validateLinkTarget(target); err != nil {
+		return nil, err
 	}
 	cur, err := f.resolve(ctx, base, false)
 	if err != nil {
@@ -195,6 +212,12 @@ func (f *Fs) putLink(ctx context.Context, in io.Reader, src fs.ObjectInfo, optio
 // exist yet.
 func (f *Fs) storeLink(ctx context.Context, remote, target string, meta fs.Metadata) error {
 	base := strings.TrimSuffix(remote, fs.LinkSuffix)
+	if base == "" {
+		return errors.New("posixmeta: invalid symlink name")
+	}
+	if err := f.rejectReserved(base); err != nil {
+		return err
+	}
 	if _, err := f.writeLinkSidecar(ctx, base, target, meta); err != nil {
 		return err
 	}
@@ -234,9 +257,24 @@ func (f *Fs) moveLink(ctx context.Context, src *posixLinkObject, remote string) 
 		return f.materializeLink(ctx, src, remote)
 	}
 	dstTarget := strings.TrimSuffix(remote, fs.LinkSuffix)
+	// A link destination is a name like any other: `remote` may be empty (which
+	// would write the base root's own sidecar) and it must not name an object
+	// this backend owns.
+	if dstTarget == "" {
+		return nil, fmt.Errorf("posixmeta: invalid symlink name %q", remote)
+	}
+	if err := f.rejectReserved(dstTarget); err != nil {
+		return nil, err
+	}
 
 	srcAbs := f.absRemote(srcTarget)
 	dstAbs := f.absRemote(dstTarget)
+	if srcAbs == dstAbs {
+		// Renaming a link onto itself must not delete the sidecar that *is* the
+		// link: the write below and the delete that follows would hit the same
+		// path and leave nothing behind.
+		return src, nil
+	}
 	f.quiesceAbs(ctx, srcAbs)
 	f.quiesceAbs(ctx, dstAbs)
 
@@ -301,6 +339,14 @@ func (f *Fs) copyLink(ctx context.Context, src *posixLinkObject, remote string) 
 
 	srcTarget := strings.TrimSuffix(src.remote, fs.LinkSuffix)
 	dstTarget := strings.TrimSuffix(remote, fs.LinkSuffix)
+	// See moveLink: an empty or reserved destination name must not reach the
+	// sidecar writer.
+	if dstTarget == "" {
+		return nil, fmt.Errorf("posixmeta: invalid symlink name %q", remote)
+	}
+	if err := f.rejectReserved(dstTarget); err != nil {
+		return nil, err
+	}
 	srcAbs := f.absRemote(srcTarget)
 	dstAbs := f.absRemote(dstTarget)
 	f.quiesceAbs(ctx, dstAbs)

@@ -314,3 +314,89 @@ func TestProxyLinkListR(t *testing.T) {
 		t.Fatalf("ListR missed entries %v (saw %v)", want, seen)
 	}
 }
+
+// TestProxyLinkRejectsReservedAndEmptyDestinations pins the destination-side
+// guards of the link path: a proxied link is stored as the sidecar of its base
+// name, so renaming or copying one onto a reserved name (or onto
+// `.rclonelink`, whose base is empty) would write or delete a sidecar this
+// backend owns instead of creating an entry.
+func TestProxyLinkRejectsReservedAndEmptyDestinations(t *testing.T) {
+	ctx := context.Background()
+	f, _ := proxyLinkTestFs(t, nil)
+	putLinkForTest(t, f, "link.txt.rclonelink", "target.txt")
+
+	bad := []string{
+		".rclonelink", // empty base name
+		defaultSidecarPrefix + ".victim.rclonelink",            // a per-entry sidecar
+		defaultSidecarPrefix + mapTempPrefix + ".1.rclonelink", // a staging object
+	}
+	for _, remote := range bad {
+		obj, err := f.NewObject(ctx, "link.txt.rclonelink")
+		if err != nil {
+			t.Fatalf("NewObject(link.txt.rclonelink): %v", err)
+		}
+		if _, err := f.Move(ctx, obj, remote); err == nil {
+			t.Fatalf("Move of a link to %q must be refused", remote)
+		}
+		if _, err := f.Copy(ctx, obj, remote); err == nil {
+			t.Fatalf("Copy of a link to %q must be refused", remote)
+		}
+	}
+
+	// The link itself is untouched by the refused operations.
+	obj, err := f.NewObject(ctx, "link.txt.rclonelink")
+	if err != nil {
+		t.Fatalf("link.txt.rclonelink disappeared: %v", err)
+	}
+	lo, ok := obj.(*posixLinkObject)
+	if !ok || lo.target != "target.txt" {
+		t.Fatalf("link = %v (link object=%v), want target.txt", obj, ok)
+	}
+
+	// Renaming a link onto itself is a no-op that must not delete the sidecar
+	// that *is* the link.
+	if _, err := f.Move(ctx, obj, "link.txt.rclonelink"); err != nil {
+		t.Fatalf("Move onto itself: %v", err)
+	}
+	obj, err = f.NewObject(ctx, "link.txt.rclonelink")
+	if err != nil {
+		t.Fatalf("link.txt.rclonelink vanished after a self-rename: %v", err)
+	}
+	if lo, ok := obj.(*posixLinkObject); !ok || lo.target != "target.txt" {
+		t.Fatalf("link after a self-rename = %v (link object=%v)", obj, ok)
+	}
+}
+
+// TestSetmetaValidatesSymlinkTarget pins that the metadata path validates a
+// proxied link target exactly like a `.rclonelink` upload does: only the upload
+// was checked before, so `backend setmeta -o symlink=` could store an empty,
+// NUL-containing or oversized target in a sidecar.
+func TestSetmetaValidatesSymlinkTarget(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := proxyLinkTestFs(t, nil)
+	putFileForTest(t, f, "plain.txt", "x")
+
+	for name, target := range map[string]string{
+		"nul":      "a\x00b",
+		"too long": strings.Repeat("x", maxLinkTargetSize+1),
+	} {
+		_, err := f.Command(ctx, "setmeta", []string{"plain.txt"}, map[string]string{"symlink": target})
+		if err == nil {
+			t.Fatalf("setmeta accepted a %s symlink target", name)
+		}
+	}
+	if sc, err := os.Stat(filepath.Join(rawDir, sidecarRel("plain.txt"))); err == nil {
+		t.Fatalf("rejected target left a sidecar (%v)", sc.Size())
+	}
+
+	// A valid target is still accepted, and can be cleared again.
+	if _, err := f.Command(ctx, "setmeta", []string{"plain.txt"}, map[string]string{"symlink": "target.txt"}); err != nil {
+		t.Fatalf("setmeta with a valid target: %v", err)
+	}
+	if sc := readSidecar(t, rawDir, "plain.txt"); sc.Symlink != "target.txt" {
+		t.Fatalf("sidecar symlink = %q", sc.Symlink)
+	}
+	if _, err := f.Command(ctx, "setmeta", []string{"plain.txt"}, map[string]string{"symlink": ""}); err != nil {
+		t.Fatalf("clearing the symlink attribute: %v", err)
+	}
+}

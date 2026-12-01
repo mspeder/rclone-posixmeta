@@ -113,6 +113,13 @@ func applyPOSIXAttrs(cur *resolvedMeta, meta fs.Metadata, allowSymlink bool) (to
 			if !allowSymlink {
 				continue
 			}
+			// Clearing the attribute is legal; storing a target is not unless it
+			// passes the same checks as a `.rclonelink` upload (invariant 8).
+			if v != "" {
+				if err := validateLinkTarget(v); err != nil {
+					return false, nil, err
+				}
+			}
 			cur.symlink = v
 			touched = true
 		case "btime":
