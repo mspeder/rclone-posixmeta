@@ -1105,6 +1105,79 @@ func TestMoveMovesSidecar(t *testing.T) {
 	}
 }
 
+// TestMutatorsRejectReservedNames covers every entry point that can name a
+// destination object: a payload renamed, copied, moved or created at a sidecar
+// path becomes that entry's metadata (`<prefix>.<name>`) or a whole directory's
+// map (`<prefix>`), which is a privilege escalation on an --allow-other mount.
+// Only `Put` used to be guarded.
+func TestMutatorsRejectReservedNames(t *testing.T) {
+	ctx := context.Background()
+	for _, layout := range []string{layoutSparse, layoutDir} {
+		t.Run(layout, func(t *testing.T) {
+			rawDir := t.TempDir()
+			writeFile(t, filepath.Join(rawDir, "evil.txt"), "forged")
+			writeFile(t, filepath.Join(rawDir, "src.txt"), "payload")
+			writeFile(t, filepath.Join(rawDir, "dir", "inner.txt"), "x")
+			extra := map[string]string{"sidecar_layout": layout}
+			f := newTestFs(t, rawDir, extra)
+
+			reserved := sidecarRel("victim.txt")       // <prefix>.<name>
+			bare := defaultSidecarPrefix               // <prefix> itself
+			staging := defaultSidecarPrefix + ".tmp.x" // <prefix>.tmp.<id>
+
+			for _, dst := range []string{reserved, bare, staging} {
+				obj, err := f.NewObject(ctx, "evil.txt")
+				if err != nil {
+					t.Fatalf("NewObject(evil.txt): %v", err)
+				}
+				if _, err := f.Move(ctx, obj, dst); err == nil {
+					t.Fatalf("Move to %q must be refused", dst)
+				}
+				src, err := f.NewObject(ctx, "src.txt")
+				if err != nil {
+					t.Fatalf("NewObject(src.txt): %v", err)
+				}
+				if _, err := f.Copy(ctx, src, dst); err == nil {
+					t.Fatalf("Copy to %q must be refused", dst)
+				}
+				if err := f.Mkdir(ctx, dst); err == nil {
+					t.Fatalf("Mkdir(%q) must be refused", dst)
+				}
+				if _, err := f.MkdirMetadata(ctx, dst, fs.Metadata{"mode": "0777"}); err == nil {
+					t.Fatalf("MkdirMetadata(%q) must be refused", dst)
+				}
+				if err := f.DirMove(ctx, f, "dir", dst); err == nil {
+					t.Fatalf("DirMove to %q must be refused", dst)
+				}
+			}
+
+			// Nothing must have landed in the reserved namespace.
+			for _, name := range []string{reserved, bare, staging} {
+				if _, err := os.Stat(filepath.Join(rawDir, name)); !os.IsNotExist(err) {
+					t.Fatalf("reserved path %q was created (stat err=%v)", name, err)
+				}
+			}
+			// The original objects are untouched.
+			for _, name := range []string{"evil.txt", "src.txt", filepath.Join("dir", "inner.txt")} {
+				if _, err := os.Stat(filepath.Join(rawDir, name)); err != nil {
+					t.Fatalf("%q must still exist: %v", name, err)
+				}
+			}
+			// A non-reserved destination keeps working.
+			obj, err := f.NewObject(ctx, "evil.txt")
+			if err != nil {
+				t.Fatalf("NewObject(evil.txt): %v", err)
+			}
+			if _, err := f.Move(ctx, obj, "renamed.txt"); err != nil {
+				t.Fatalf("Move to a normal name: %v", err)
+			}
+			if err := f.Mkdir(ctx, "sub"); err != nil {
+				t.Fatalf("Mkdir(sub): %v", err)
+			}
+		})
+	}
+}
+
 func TestDirMoveMovesDirectorySidecar(t *testing.T) {
 	ctx := context.Background()
 	rawDir := t.TempDir()

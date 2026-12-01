@@ -715,6 +715,24 @@ func (f *Fs) isSidecar(remote string) bool {
 	return base == f.opt.SidecarPrefix || strings.HasPrefix(base, f.opt.SidecarPrefix+".")
 }
 
+// rejectReserved refuses to create the object remote because its name belongs to
+// this backend.
+//
+// A payload accepted at a reserved name is not user data: the next metadata read
+// parses it as the attributes of another entry (`<prefix>.<name>` in the sparse
+// layout) or of a whole directory (`<prefix>` in the dir layout), so it can grant
+// an arbitrary mode/uid/gid. `Put` is not the only way in - the VFS reaches
+// `Move`, `DirMove`, `Copy` and `Mkdir` for `rename`, `mv` of a directory,
+// `cp -p` and `mkdir`, all of which can name a reserved destination. The guard is
+// therefore unconditional and installed on every mutator, not just on uploads
+// (ADR 0014).
+func (f *Fs) rejectReserved(remote string) error {
+	if f.isSidecar(remote) {
+		return fmt.Errorf("posixmeta: cannot write directly to reserved sidecar path %q", remote)
+	}
+	return nil
+}
+
 // validateSidecarPrefix rejects prefixes that cannot be used as an object name.
 //
 // The prefix names real objects (`<prefix>`, `<prefix>.<name>`, and in the dir
@@ -1090,8 +1108,8 @@ func (f *Fs) putObject(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 	// uploaded to a sidecar path would be parsed as an entry's metadata and
 	// could grant arbitrary mode/uid/gid, so the guard is unconditional.
 	// hide_sidecars only controls whether existing sidecars are visible.
-	if f.isSidecar(remote) {
-		return nil, fmt.Errorf("posixmeta: cannot write directly to reserved sidecar path %q", remote)
+	if err := f.rejectReserved(remote); err != nil {
+		return nil, err
 	}
 	// A symlink is stored in its sidecar, not as a payload object.
 	if f.opt.ProxyLinks && isLinkRemote(remote) {
@@ -1161,6 +1179,12 @@ func (f *Fs) afterPut(ctx context.Context, remote string, src fs.ObjectInfo, opt
 
 // Mkdir creates a directory on the wrapped remote.
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
+	// A directory at a reserved name would collide with the sidecars (in the dir
+	// layout the bare prefix *is* the directory's map), so it is refused like a
+	// payload write.
+	if err := f.rejectReserved(dir); err != nil {
+		return err
+	}
 	if err := f.wrapped.Mkdir(ctx, dir); err != nil {
 		return err
 	}
@@ -1174,6 +1198,9 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 // It is what makes `rclone copy --metadata` (and sync) preserve directory
 // mode/uid/gid instead of dropping them.
 func (f *Fs) MkdirMetadata(ctx context.Context, dir string, metadata fs.Metadata) (fs.Directory, error) {
+	if err := f.rejectReserved(dir); err != nil {
+		return nil, err
+	}
 	posixMeta, passthrough := splitPOSIXMetadata(metadata)
 
 	var wrappedDir fs.Directory
@@ -1203,6 +1230,9 @@ func (f *Fs) MkdirMetadata(ctx context.Context, dir string, metadata fs.Metadata
 // It preserves the wrapped backend's server-side copy instead of degrading to a
 // download plus re-upload.
 func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	if err := f.rejectReserved(remote); err != nil {
+		return nil, err
+	}
 	if lo, ok := src.(*posixLinkObject); ok && f.opt.ProxyLinks {
 		return f.copyLink(ctx, lo, remote)
 	}
@@ -1400,6 +1430,11 @@ func (f *Fs) purgeRecurse(ctx context.Context, dir string) error {
 
 // Move moves/renames an object along with its sidecar file if present.
 func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	// Renaming a payload onto a reserved name would hand the entry's metadata to
+	// whoever wrote the payload: the object at `.posixmeta.x` *is* x's sidecar.
+	if err := f.rejectReserved(remote); err != nil {
+		return nil, err
+	}
 	if lo, ok := src.(*posixLinkObject); ok && f.opt.ProxyLinks {
 		return f.moveLink(ctx, lo, remote)
 	}
@@ -1449,6 +1484,9 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 
 // DirMove moves/renames a directory along with its directory-level sidecar.
 func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
+	if err := f.rejectReserved(dstRemote); err != nil {
+		return err
+	}
 	doDirMove := f.wrapped.Features().DirMove
 	if doDirMove == nil {
 		return fs.ErrorCantDirMove
