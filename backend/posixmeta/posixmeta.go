@@ -970,15 +970,58 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 		return
 	}
 	do(ctx, func(remote string, entryType fs.EntryType) {
-		absRemote := f.absRemote(strings.TrimSuffix(remote, "/"))
-		f.invalidateCacheAbs(absRemote)
-		// A directory sidecar change also changes the inherited owner of
-		// everything below it. Only the changed entry's subtree is dropped:
-		// invalidating from its parent would also discard its siblings, which
-		// is a full cache scan per notification on a busy mount.
-		f.invalidateSubtree(absRemote)
+		f.invalidateChangeAbs(f.absRemote(strings.TrimSuffix(remote, "/")), entryType)
 		notifyFunc(remote, entryType)
 	}, pollIntervalChan)
+}
+
+// invalidateChangeAbs drops the cached metadata that a wrapped change
+// notification can affect.
+//
+// A directory's own attributes are the baseline everything below it inherits, so
+// a directory event invalidates that directory's subtree. An object event does
+// not: a payload write never changes a resolved POSIX attribute, and the subtree
+// walk is a full cache scan, which a poll of a busy directory would pay once per
+// changed file. The exception is a notification for a metadata sidecar (another
+// process or mount doing `chmod`/`chown`): that looks like an object event but
+// does change the entry it belongs to - and, when that entry is a directory, its
+// whole subtree.
+func (f *Fs) invalidateChangeAbs(absRemote string, entryType fs.EntryType) {
+	switch entryType {
+	case fs.EntryDirectory:
+		f.invalidateCacheAbs(absRemote)
+		f.invalidateSubtree(absRemote)
+		return
+	case fs.EntryObject:
+		if !f.isSidecar(absRemote) {
+			// A payload write. Its metadata, if it carried any, is applied to the
+			// sidecar (sparse) or the directory map (dir), and that object write
+			// arrives as its own notification, so nothing cached here can be
+			// stale. In the dir layout there is nothing per entry to drop at all.
+			if f.dirMode {
+				return
+			}
+			f.invalidateCacheAbs(absRemote)
+			return
+		}
+		// Sidecar, map, staging or quarantine object: drop what it describes.
+		f.invalidateCacheAbs(absRemote)
+		if target, ok := f.sidecarTarget(absRemote); ok {
+			f.invalidateCacheAbs(target)
+			f.invalidateSubtree(target)
+			return
+		}
+		if !f.dirMode && path.Base(strings.TrimSuffix(absRemote, "/")) == f.opt.SidecarPrefix {
+			// The base root's own sidecar (`<prefix>` inside the root).
+			f.invalidateCacheAbs("")
+			f.invalidateSubtree("")
+		}
+		return
+	}
+	// Unknown entry type: stay conservative, a new kind of event must not serve
+	// stale metadata.
+	f.invalidateCacheAbs(absRemote)
+	f.invalidateSubtree(absRemote)
 }
 
 // DirCacheFlush asks the wrapped remote to flush its directory cache.

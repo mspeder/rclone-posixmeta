@@ -1066,3 +1066,88 @@ func TestDirLayoutStagingLeftoversAreIgnored(t *testing.T) {
 		t.Fatal("List accepted a per-entry sidecar under sidecar_layout=dir")
 	}
 }
+
+// directoryForTest looks up the directory entry the backend exposes for remote.
+func directoryForTest(t *testing.T, f *Fs, remote string) fs.Directory {
+	t.Helper()
+	parent := parentRemote(remote)
+	entries, err := f.List(context.Background(), parent)
+	if err != nil {
+		t.Fatalf("List(%q): %v", parent, err)
+	}
+	for _, entry := range entries {
+		if dir, ok := entry.(fs.Directory); ok && dir.Remote() == remote {
+			return dir
+		}
+	}
+	t.Fatalf("directory %q is not listed under %q", remote, parent)
+	return nil
+}
+
+// mapStateLoaded reports whether the map of dir is held in memory.
+func mapStateLoaded(f *Fs, dir string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.maps[dir]
+	return ok
+}
+
+// TestDirLayoutFlushPrefixCoversOwnMap pins that flushing a subtree also persists
+// the directory's own attributes: in the dir layout they are queued under the
+// parent's map, which sits outside the subtree prefix. DirMove depends on it.
+func TestDirLayoutFlushPrefixCoversOwnMap(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, map[string]string{"writeback_delay": "1h"})
+	if err := f.Mkdir(ctx, "d"); err != nil {
+		t.Fatalf("Mkdir(d): %v", err)
+	}
+	dir := directoryForTest(t, f, "d")
+	if err := dir.(fs.SetMetadataer).SetMetadata(ctx, fs.Metadata{"mode": "0700"}); err != nil {
+		t.Fatalf("SetMetadata(d): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rawDir, defaultSidecarPrefix)); !os.IsNotExist(err) {
+		t.Fatalf("root map written before the writeback delay: %v", err)
+	}
+
+	if err := f.flushPrefixPending(ctx, "d"); err != nil {
+		t.Fatalf("flushPrefixPending(d): %v", err)
+	}
+	requireKeys(t, readMapDoc(t, rawDir, ""), "d")
+	meta, err := dir.(fs.Metadataer).Metadata(ctx)
+	if err != nil {
+		t.Fatalf("Metadata(d): %v", err)
+	}
+	if meta["mode"] != "0700" {
+		t.Fatalf("mode of d = %q, want 0700", meta["mode"])
+	}
+}
+
+// TestDirLayoutChangeNotifyDropsTouchedMap pins that a notification for a
+// directory map drops that map's cached state.
+func TestDirLayoutChangeNotifyDropsTouchedMap(t *testing.T) {
+	ctx := context.Background()
+	f, _ := dirLayoutFs(t, nil)
+	if err := f.Mkdir(ctx, "d"); err != nil {
+		t.Fatalf("Mkdir(d): %v", err)
+	}
+	putFileForTest(t, f, "d/a.txt", "a")
+	if meta := metadataForTest(t, f, "d/a.txt"); meta["mode"] == "" {
+		t.Fatalf("mode of d/a.txt is empty")
+	}
+	if !mapStateLoaded(f, "d") {
+		t.Fatal("map of d is not loaded after reading d/a.txt")
+	}
+
+	f.invalidateChangeAbs("d/"+defaultSidecarPrefix, fs.EntryObject)
+	if mapStateLoaded(f, "d") {
+		t.Fatal("notification for the map of d kept its state cached")
+	}
+	// A payload notification leaves the map alone.
+	if meta := metadataForTest(t, f, "d/a.txt"); meta["mode"] == "" {
+		t.Fatalf("mode of d/a.txt is empty after reload")
+	}
+	f.invalidateChangeAbs("d/a.txt", fs.EntryObject)
+	if !mapStateLoaded(f, "d") {
+		t.Fatal("payload notification dropped the map of d")
+	}
+}

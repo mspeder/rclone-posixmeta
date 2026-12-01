@@ -363,6 +363,14 @@ func (f *Fs) flushAllPending(ctx context.Context) error {
 }
 
 // flushPrefixPending flushes pending updates for dir and everything below it.
+//
+// A pending update is keyed by its write unit: the entry path in the sparse
+// layout, the directory map in the dir layout, so the units of a subtree are
+// selected by prefix. The dir layout has one exception: a directory's own
+// attributes are stored in the map of its *parent*, which lies outside the
+// prefix, so that unit is flushed explicitly. DirMove relies on this to persist
+// the source tree before it moves, and the moved directory's own entry is part
+// of it.
 func (f *Fs) flushPrefixPending(ctx context.Context, dir string) error {
 	prefix := f.absRemote(strings.TrimSuffix(dir, "/"))
 	f.mu.Lock()
@@ -370,6 +378,19 @@ func (f *Fs) flushPrefixPending(ctx context.Context, dir string) error {
 	for r := range f.pending {
 		if prefix == "" || r == prefix || strings.HasPrefix(r, prefix+"/") {
 			remotes = append(remotes, r)
+		}
+	}
+	if f.dirMode {
+		parent := f.mapDirOf(prefix)
+		queued := false
+		for _, r := range remotes {
+			if r == parent {
+				queued = true
+				break
+			}
+		}
+		if !queued {
+			remotes = append(remotes, parent)
 		}
 	}
 	f.mu.Unlock()

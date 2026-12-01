@@ -1301,6 +1301,85 @@ func TestCacheKeepsRecentlyUsedEntries(t *testing.T) {
 	assertCacheConsistent(t, f)
 }
 
+// cachedRemotes reports which of remotes currently hold a cache entry.
+func cachedRemotes(t *testing.T, f *Fs, remotes ...string) map[string]bool {
+	t.Helper()
+	out := make(map[string]bool, len(remotes))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, remote := range remotes {
+		_, ok := f.cache[remote]
+		out[remote] = ok
+	}
+	return out
+}
+
+// TestChangeNotifyInvalidatesWhatChanged pins the scoping of change
+// notifications: a payload write must not walk the whole cache for a subtree it
+// cannot change, while a metadata sidecar write must.
+func TestChangeNotifyInvalidatesWhatChanged(t *testing.T) {
+	f := newTestFs(t, t.TempDir(), map[string]string{"cache_ttl": "5m"})
+	mode := func(s string) *sidecarData { return &sidecarData{Version: sidecarSchemaVersion, Mode: s} }
+	prime := func() {
+		f.putCache("d", mode("0755"))
+		f.putCache("d/a.txt", mode("0600"))
+		f.putCache("d/sub/b.txt", mode("0601"))
+		f.putCache("e/c.txt", mode("0602"))
+	}
+	all := []string{"d", "d/a.txt", "d/sub/b.txt", "e/c.txt"}
+
+	// A payload change drops only that entry: a write never alters a resolved
+	// POSIX attribute of anything below it.
+	prime()
+	f.invalidateChangeAbs("d/a.txt", fs.EntryObject)
+	got := cachedRemotes(t, f, all...)
+	if got["d/a.txt"] {
+		t.Fatal("payload change kept the changed entry cached")
+	}
+	for _, keep := range []string{"d", "d/sub/b.txt", "e/c.txt"} {
+		if !got[keep] {
+			t.Fatalf("payload change of d/a.txt dropped %q", keep)
+		}
+	}
+
+	// A directory event changes the inheritance baseline of everything below it.
+	prime()
+	f.invalidateChangeAbs("d", fs.EntryDirectory)
+	got = cachedRemotes(t, f, all...)
+	for _, gone := range []string{"d", "d/a.txt", "d/sub/b.txt"} {
+		if got[gone] {
+			t.Fatalf("directory change kept %q cached", gone)
+		}
+	}
+	if !got["e/c.txt"] {
+		t.Fatal("directory change of d dropped the sibling subtree e")
+	}
+
+	// A directory sidecar is a metadata write: the entry and its subtree go.
+	prime()
+	f.invalidateChangeAbs(".posixmeta.d", fs.EntryObject)
+	got = cachedRemotes(t, f, all...)
+	for _, gone := range []string{"d", "d/a.txt", "d/sub/b.txt"} {
+		if got[gone] {
+			t.Fatalf("sidecar change kept %q cached", gone)
+		}
+	}
+	if !got["e/c.txt"] {
+		t.Fatal("sidecar change of d dropped the sibling subtree e")
+	}
+
+	// The base root's own sidecar has no entry name to map to.
+	prime()
+	f.invalidateChangeAbs(defaultSidecarPrefix, fs.EntryObject)
+	got = cachedRemotes(t, f, all...)
+	for _, gone := range all {
+		if got[gone] {
+			t.Fatalf("root sidecar change kept %q cached", gone)
+		}
+	}
+	assertCacheConsistent(t, f)
+}
+
 func TestCacheDropsExpiredEntriesOnAccess(t *testing.T) {
 	ctx := context.Background()
 	rawDir := t.TempDir()

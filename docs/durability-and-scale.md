@@ -48,9 +48,14 @@ Forwarded to the wrapped backend, with sidecar bookkeeping around them:
 * **`MkdirMetadata`** — makes `rclone copy --metadata`/`sync` preserve directory
   mode/uid/gid (POSIX keys go to the sidecar, the rest to the wrapped backend).
   `ReadDirMetadata`/`WriteDirMetadata`/`UserDirMetadata` are advertised.
-* **`ChangeNotify`** — notifications invalidate the affected cache entries and
-  the subtree below the changed directory. Only advertised when the wrapped
-  backend supports it (otherwise stock "poll-interval not supported" behaviour).
+* **`ChangeNotify`** — notifications invalidate only what they can affect: a
+  directory event drops that directory's entry and the subtree below it, an
+  object event drops just that entry (a payload write cannot change a resolved
+  POSIX attribute, so it does not pay for a cache-wide subtree scan), and an
+  event for a metadata sidecar or directory map drops the entry it describes
+  plus its subtree — that is how a `chmod`/`chown` performed by another process
+  or mount becomes visible. Only advertised when the wrapped backend supports it
+  (otherwise stock "poll-interval not supported" behaviour).
 * **`PutUnchecked`**, **`About`**, **`DirCacheFlush`**, **`SlowModTime`**,
   **`NoMultiThreading`** — forwarded when available.
 * `PartialUploads` is deliberately **not** forwarded (see residual 4).
@@ -168,7 +173,14 @@ the affected paths log and/or count errors.
    `invalidateSubtree`, `cancelPendingPrefix` and `quiescePrefix` are O(cached
    entries) while holding `f.mu` (~65k iterations ≈ 1 ms at the default cap).
    They only run on directory moves/purges and on owner changes — not on plain
-   `chmod` (which only invalidates descendants) or per-entry writes.
+   `chmod` (which only invalidates descendants), not on per-entry writes, and no
+   longer on `ChangeNotify` for a payload write (only directory events and
+   metadata sidecar/map events walk a subtree). In the `dir` layout the units
+   these helpers match are directory maps, so a subtree's own map is covered by
+   the prefix while the directory's own attributes live in its *parent* map;
+   `flushPrefixPending` flushes that parent map explicitly (it is what makes
+   `DirMove` persist a moved directory's own metadata), and the rest is safe
+   because a map write always serialises the current in-memory map state.
 8. **Prefetch is synchronous inside `List`.** A directory containing many
    sidecars delays that listing by up to `64 * prefetch_workers` fetches
    (hard-capped at 30 s); the rest are read on demand. *Workaround:*
