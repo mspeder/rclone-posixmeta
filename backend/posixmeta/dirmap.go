@@ -611,6 +611,12 @@ func (f *Fs) mapStateFor(ctx context.Context, dir string) (*mapState, error) {
 				// would drop that update (and later write the older map back).
 				// The state stays expired, so the next access refreshes it.
 				if cur.gen == ml.gen && cur.written == ml.written {
+					// Byte accounting must follow the refreshed entries, or
+					// cache_max_size drifts away from the real cached size.
+					f.mapBytes += fresh.bytes - cur.bytes
+					if f.mapBytes < 0 {
+						f.mapBytes = 0
+					}
 					cur.entries = fresh.entries
 					cur.bytes = fresh.bytes
 					cur.modTime = fresh.modTime
@@ -694,7 +700,12 @@ func (f *Fs) mapApply(ctx context.Context, absRemote string, sc *sidecarData, mo
 			f.mu.Unlock()
 			return false, nil
 		}
-		st.bytes += sidecarBytes(key, sc) - sidecarBytes(key, cur)
+		delta := sidecarBytes(key, sc) - sidecarBytes(key, cur)
+		st.bytes += delta
+		// Keep the global byte counter in step, or cache_max_size stops being
+		// enforced: a long-lived mount would keep evicting (or never evicting)
+		// against a total that no longer matches the cached maps.
+		f.mapBytes += delta
 		if sc == nil {
 			delete(st.entries, key)
 		} else {

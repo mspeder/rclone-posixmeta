@@ -1486,3 +1486,40 @@ func TestDirLayoutRepairValidatesSalvage(t *testing.T) {
 		t.Fatalf("repair did not report the dropped entries: %+v", r)
 	}
 }
+
+// TestDirLayoutMapByteAccountingIsExact pins that the global map byte counter
+// tracks the cached maps. cache_max_size is enforced against it, so a counter
+// that misses the deltas of an update stops bounding anything: it either evicts
+// healthy maps or lets the cache grow past the cap.
+func TestDirLayoutMapByteAccountingIsExact(t *testing.T) {
+	f, _ := dirLayoutFs(t, map[string]string{"cache_ttl": "5m"})
+	putFileForTest(t, f, "a.txt", "a")
+	putFileForTest(t, f, "b.txt", "b")
+
+	check := func(stage string) {
+		t.Helper()
+		f.mu.Lock()
+		var want int64
+		for _, st := range f.maps {
+			want += st.size()
+		}
+		f.mu.Unlock()
+		if got := f.cacheStatsSnapshot()["maps_bytes"]; got != want {
+			t.Fatalf("%s: maps_bytes = %v, want %d", stage, got, want)
+		}
+	}
+
+	// Growing updates, then shrinking ones (an override reverted to the default
+	// removes the key from the map).
+	for _, mode := range []string{"0700", "0600", "0400"} {
+		setmetaForTest(t, f, "a.txt", "mode", mode)
+		check("after setmeta mode=" + mode)
+	}
+	setmetaForTest(t, f, "b.txt", "mode", "0700")
+	check("after setmeta b.txt")
+	// Revert both to the default: the map keys disappear again.
+	setmetaForTest(t, f, "a.txt", "mode", "0644")
+	check("after reverting a.txt")
+	setmetaForTest(t, f, "b.txt", "mode", "0644")
+	check("after reverting b.txt")
+}
