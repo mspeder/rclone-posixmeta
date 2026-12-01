@@ -22,6 +22,23 @@ import (
 // The returned error is only non-nil for the synchronous paths; queued updates
 // are retried in the background until they succeed, so they are never silently
 // dropped.
+// persistSidecarNow persists a sidecar on the synchronous path.
+//
+// The optimistic cache entry was installed by scheduleSidecarUpdate so a stat
+// immediately after `chmod` reports the new value. Nothing retries on this path,
+// so a failed write must drop that entry instead of leaving a value cached that
+// is not on the remote: the next read would report metadata that a remount (or
+// another client) will not see.
+func (f *Fs) persistSidecarNow(ctx context.Context, absRemote string, sc *sidecarData) error {
+	if err := f.persistSidecarAbs(ctx, absRemote, sc); err != nil {
+		f.invalidateCacheAbs(absRemote)
+		return err
+	}
+	return nil
+}
+
+// scheduleSidecarUpdate queues (or, without debouncing, persists) the sidecar of
+// remote.
 func (f *Fs) scheduleSidecarUpdate(ctx context.Context, remote string, sc *sidecarData) error {
 	if f.dirMode {
 		return f.scheduleDirUpdate(ctx, remote, sc)
@@ -32,7 +49,7 @@ func (f *Fs) scheduleSidecarUpdate(ctx context.Context, remote string, sc *sidec
 	delay := time.Duration(f.opt.WritebackDelay)
 	if delay <= 0 || f.opt.WritebackWorkers <= 0 || f.isStopped() {
 		f.quiesceAbs(ctx, absRemote)
-		return f.persistSidecarAbs(ctx, absRemote, sc)
+		return f.persistSidecarNow(ctx, absRemote, sc)
 	}
 
 	f.startWriteback()
@@ -41,7 +58,7 @@ func (f *Fs) scheduleSidecarUpdate(ctx context.Context, remote string, sc *sidec
 	if f.stopped {
 		f.mu.Unlock()
 		f.quiesceAbs(ctx, absRemote)
-		return f.persistSidecarAbs(ctx, absRemote, sc)
+		return f.persistSidecarNow(ctx, absRemote, sc)
 	}
 	// Keeping the debounce queue bounded matters on a mount that touches more
 	// entries than expected: persist synchronously rather than grow without
@@ -51,7 +68,7 @@ func (f *Fs) scheduleSidecarUpdate(ctx context.Context, remote string, sc *sidec
 			f.writeStat.overflow++
 			f.mu.Unlock()
 			f.quiesceAbs(ctx, absRemote)
-			return f.persistSidecarAbs(ctx, absRemote, sc)
+			return f.persistSidecarNow(ctx, absRemote, sc)
 		}
 	}
 

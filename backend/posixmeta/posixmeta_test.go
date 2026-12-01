@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,6 +117,20 @@ func assertNoSidecar(t *testing.T, rawDir, remote string) {
 	if _, err := os.Stat(filepath.Join(rawDir, sidecarRel(remote))); !os.IsNotExist(err) {
 		t.Fatalf("unexpected sidecar for %q (stat err=%v)", remote, err)
 	}
+}
+
+// failingPutFs fails uploads whose name matches, so a test can drive the error
+// paths of a metadata write.
+type failingPutFs struct {
+	fs.Fs
+	match func(remote string) bool
+}
+
+func (r failingPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if r.match(src.Remote()) {
+		return nil, errors.New("injected write failure")
+	}
+	return r.Fs.Put(ctx, in, src, options...)
 }
 
 func readSidecar(t *testing.T, rawDir, remote string) sidecarData {
@@ -1938,5 +1953,31 @@ func TestNewFsRejectsInvalidSidecarPrefix(t *testing.T) {
 		"sidecar_prefix": ".hidden",
 	})); err != nil {
 		t.Fatalf("NewFs rejected a valid sidecar_prefix: %v", err)
+	}
+}
+
+// TestSyncWritebackDoesNotCacheFailedWrite pins that a failed synchronous
+// metadata write does not leave the optimistic cache entry behind: nothing
+// retries on that path, so the cached value would be a lie the mount reports
+// until cache_ttl expires while the remote has no sidecar at all.
+func TestSyncWritebackDoesNotCacheFailedWrite(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	writeFile(t, filepath.Join(rawDir, "f.txt"), "x")
+	// writeback_delay=0 (the test default) makes the write synchronous; a
+	// non-zero cache_ttl is what makes the optimistic entry observable.
+	f := newTestFs(t, rawDir, map[string]string{"cache_ttl": "5m"})
+	f.base = failingPutFs{Fs: f.base, match: func(remote string) bool {
+		return strings.HasPrefix(filepath.Base(remote), defaultSidecarPrefix)
+	}}
+
+	if _, err := f.Command(ctx, "setmeta", []string{"f.txt"}, map[string]string{"mode": "0700"}); err == nil {
+		t.Fatal("setmeta must report the failed sidecar write")
+	}
+	if _, err := os.Stat(filepath.Join(rawDir, sidecarRel("f.txt"))); !os.IsNotExist(err) {
+		t.Fatalf("the sidecar must not exist after a failed write (stat err=%v)", err)
+	}
+	if meta := metadataForTest(t, f, "f.txt"); meta["mode"] != "0644" {
+		t.Fatalf("metadata = %v, want the default mode: the failed write must not be cached", meta)
 	}
 }
