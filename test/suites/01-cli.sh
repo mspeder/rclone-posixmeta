@@ -681,3 +681,44 @@ test_cli_direct_sidecar_write_rejected_without_hiding() {
 		pm copyto "$PM_IN/payload.txt" pm:.posixmeta
 }
 
+# A payload that reaches a reserved name is not user data: it is parsed as the
+# attributes of another entry (`<prefix>.<name>`) or of a whole directory
+# (`<prefix>`). Put is not the only way to name a destination - rename, mv of a
+# directory and mkdir all reach Move/DirMove/Mkdir - so every mutator must refuse
+# the reserved namespace (ADR 0014).
+test_cli_reserved_namespace_rejected_by_every_mutator() {
+	_cli_setup
+	_cli_make_file victim.txt "victim payload"
+	pm backend setmeta pm: victim.txt -o mode=0700 >/dev/null
+	_cli_make_file evil.txt "forged"
+
+	pm_assert_failure "rename onto a sidecar path" \
+		pm moveto pm:evil.txt pm:.posixmeta.victim.txt
+	pm_assert_failure "rename onto the bare prefix" \
+		pm moveto pm:evil.txt pm:.posixmeta
+	pm_assert_failure "rename onto a staging object" \
+		pm moveto pm:evil.txt pm:.posixmeta.tmp.1
+	pm_assert_failure "mkdir of a sidecar path" \
+		pm mkdir pm:.posixmeta.victim.txt
+
+	# Nothing was forged and nothing was lost.
+	pm_assert_no_file "$PM_SRC/.posixmeta.tmp.1"
+	pm_assert_file "$PM_SRC/evil.txt"
+	pm_assert_json "$(pm_sidecar_json victim.txt)" '.mode' "0700" "victim metadata untouched"
+	pm_assert_eq "0700" "$(pm_meta_of pm: victim.txt mode)" "victim mode unchanged"
+	pm_assert_eq "forged" "$(pm cat pm:evil.txt)" "source payload unchanged"
+
+	# The same guard applies to a proxied link, whose destination name is the
+	# base of the sidecar that stores it.
+	PM_CFG_OPTS[proxy_links]=true
+	_cli_setup
+	pm mkdir pm:dir
+	printf 'target.txt' >"$PM_IN/link-target"
+	pm copyto "$PM_IN/link-target" pm:dir/link.txt.rclonelink
+	pm_assert_failure "rename a link onto a sidecar path" \
+		pm moveto pm:dir/link.txt.rclonelink pm:dir/.posixmeta.victim.rclonelink
+	pm_assert_failure "rename a link to an empty name" \
+		pm moveto pm:dir/link.txt.rclonelink pm:dir/.rclonelink
+	pm_assert_eq "target.txt" "$(pm cat pm:dir/link.txt.rclonelink)" "link survives the refusals"
+}
+
