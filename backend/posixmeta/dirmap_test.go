@@ -1488,6 +1488,88 @@ func TestDirLayoutRepairValidatesSalvage(t *testing.T) {
 }
 
 // TestDirLayoutMoveKeepsMapCached pins that a rename does not throw away the
+
+// blockingMapReadFs blocks reads of a directory map object until release is
+// closed, and otherwise honours the caller's context.
+type blockingMapReadFs struct {
+	fs.Fs
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r blockingMapReadFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	if strings.HasSuffix(remote, defaultSidecarPrefix) {
+		select {
+		case r.entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return r.Fs.NewObject(ctx, remote)
+}
+
+// TestDirLayoutMapLoadWaiterIgnoresForeignCancel pins that a waiter does not
+// inherit the error of the goroutine that happened to start the load: a
+// cancelled stat (an interrupted `ls`, a VFS request the kernel dropped) must
+// not make every concurrent reader of the same map fail with context.Canceled.
+func TestDirLayoutMapLoadWaiterIgnoresForeignCancel(t *testing.T) {
+	f, _ := dirLayoutFs(t, map[string]string{"cache_ttl": "5m"})
+	putFileForTest(t, f, "a.txt", "a")
+	setmetaForTest(t, f, "a.txt", "mode", "0700")
+	f.dropAllMaps()
+
+	blocker := blockingMapReadFs{
+		Fs:      f.base,
+		entered: make(chan struct{}, 4),
+		release: make(chan struct{}),
+	}
+	f.base = blocker
+	dir := f.absRemote("")
+
+	// The first caller starts the load and is then cancelled.
+	ctx1, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, err := f.mapStateFor(ctx1, dir)
+		first <- err
+	}()
+	select {
+	case <-blocker.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the map load never started")
+	}
+
+	// The second caller joins the in-flight load.
+	type result struct {
+		st  *mapState
+		err error
+	}
+	second := make(chan result, 1)
+	go func() {
+		st, err := f.mapStateFor(context.Background(), dir)
+		second <- result{st: st, err: err}
+	}()
+	time.Sleep(50 * time.Millisecond) // let it reach the wait
+
+	cancel()
+	if err := <-first; err == nil {
+		t.Fatal("the cancelled caller must report its own cancellation")
+	}
+	close(blocker.release)
+
+	got := <-second
+	if got.err != nil {
+		t.Fatalf("second caller inherited the loader's cancellation: %v", got.err)
+	}
+	if got.st == nil || len(got.st.entries) != 1 {
+		t.Fatalf("second caller got %+v, want the loaded map", got.st)
+	}
+}
+
 // map state it just updated: mapApply already made the cached state the truth,
 // so dropping it only added a remote read on the next stat of either directory.
 func TestDirLayoutMoveKeepsMapCached(t *testing.T) {

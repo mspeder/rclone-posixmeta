@@ -561,6 +561,12 @@ func (f *Fs) loadMap(ctx context.Context, dir string) (*mapState, error) {
 	return st, nil
 }
 
+// isContextError reports whether err is a cancellation or a deadline, i.e. an
+// error that describes the caller that hit it rather than the operation.
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // mapStateFor returns the cached state of dir's map, loading it on a miss.
 // Concurrent loads are coalesced. A reload refreshes the existing state in place
 // so pointers held by in-flight updates stay valid; a dirty map is never
@@ -568,8 +574,9 @@ func (f *Fs) loadMap(ctx context.Context, dir string) (*mapState, error) {
 // map is returned together with its error (on_corrupt=error) so callers fail
 // closed.
 func (f *Fs) mapStateFor(ctx context.Context, dir string) (*mapState, error) {
-	now := time.Now()
+	var retried *mapLoad
 	for {
+		now := time.Now()
 		f.mu.Lock()
 		if st, ok := f.maps[dir]; ok && (now.Before(st.expiresAt) || st.dirty()) {
 			if st.elem != nil {
@@ -583,6 +590,16 @@ func (f *Fs) mapStateFor(ctx context.Context, dir string) (*mapState, error) {
 			f.mu.Unlock()
 			select {
 			case <-ml.done:
+				if ml.err != nil && ctx.Err() == nil && isContextError(ml.err) && ml != retried {
+					// The goroutine that started the load gave up (its own
+					// context was cancelled or timed out); that says nothing about
+					// this caller's request, so retry instead of failing with an
+					// error that belongs to someone else. A loader is unregistered
+					// before its done channel closes, so the retry starts a fresh
+					// load; the retried guard keeps a stale entry from spinning.
+					retried = ml
+					continue
+				}
 				return ml.st, ml.err
 			case <-ctx.Done():
 				return nil, ctx.Err()
