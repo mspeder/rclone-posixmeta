@@ -338,6 +338,11 @@ func TestListPrimesSidecarCache(t *testing.T) {
 	if _, err := f.List(ctx, ""); err != nil {
 		t.Fatalf("List: %v", err)
 	}
+	// The prefetch runs in the background so a listing never waits for remote
+	// reads; wait for it before asserting on the cache.
+	if err := f.waitPrefetch(ctx); err != nil {
+		t.Fatalf("waitPrefetch: %v", err)
+	}
 
 	f.mu.Lock()
 	missesAfterList := f.cacheStat.misses
@@ -368,6 +373,74 @@ func TestListPrimesSidecarCache(t *testing.T) {
 		t.Fatalf("cache hits = %d, want at least 2", hits)
 	}
 }
+
+// blockingNewObjectBase blocks object lookups until the test releases them, so a
+// caller that waits for a background prefetch deadlocks instead of merely being
+// slow.
+type blockingNewObjectBase struct {
+	fs.Fs
+	released chan struct{}
+}
+
+func (b *blockingNewObjectBase) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	select {
+	case <-b.released:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return b.Fs.NewObject(ctx, remote)
+}
+
+// TestListDoesNotWaitForPrefetch pins that a listing returns without waiting for
+// the sidecar prefetch: the prefetch reads remote objects, and a mount must never
+// block Readdir on them (the on-demand path reads whatever is still missing).
+func TestListDoesNotWaitForPrefetch(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	for _, name := range []string{"a.txt", "b.txt"} {
+		writeFile(t, filepath.Join(rawDir, name), "hello")
+		writeSidecar(t, rawDir, name, &sidecarData{Version: sidecarSchemaVersion, Mode: "0700"})
+	}
+	f := newTestFs(t, rawDir, map[string]string{"cache_ttl": "5m", "prefetch_workers": "1"})
+	base := &blockingNewObjectBase{Fs: f.wrapped, released: make(chan struct{})}
+	f.wrapped, f.base = base, base
+
+	listed := make(chan error, 1)
+	go func() {
+		_, err := f.List(ctx, "")
+		listed <- err
+	}()
+	select {
+	case err := <-listed:
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("List waits for the sidecar prefetch instead of returning")
+	}
+
+	// Releasing the gate lets the background prefetch finish and warm the cache.
+	close(base.released)
+	if err := f.waitPrefetch(ctx); err != nil {
+		t.Fatalf("waitPrefetch: %v", err)
+	}
+	f.mu.Lock()
+	misses := f.cacheStat.misses
+	f.mu.Unlock()
+	if misses == 0 {
+		t.Fatal("background prefetch read no sidecars")
+	}
+	if _, err := f.getSidecarAbs(ctx, "a.txt"); err != nil {
+		t.Fatalf("getSidecarAbs(a.txt): %v", err)
+	}
+	f.mu.Lock()
+	missesAfter := f.cacheStat.misses
+	f.mu.Unlock()
+	if missesAfter != misses {
+		t.Fatalf("lookup after the prefetch caused %d extra remote reads, want 0", missesAfter-misses)
+	}
+}
+
 func TestRmdirRemovesOrphanSidecar(t *testing.T) {
 	ctx := context.Background()
 	rawDir := t.TempDir()

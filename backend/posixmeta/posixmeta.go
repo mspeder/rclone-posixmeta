@@ -381,6 +381,13 @@ type Fs struct {
 	stopped   bool
 	workers   sync.WaitGroup
 	notify    chan struct{} // closed and replaced whenever a writeback finishes
+
+	// Background sidecar prefetch of List. It never delays a listing, so it is
+	// bounded in batches in flight and cancelled by Shutdown.
+	prefetchCtx    context.Context
+	cancelPrefetch context.CancelFunc
+	prefetchSlots  chan struct{}
+	prefetchBG     sync.WaitGroup
 }
 
 // NewFs constructs a new posixmeta wrapper filesystem.
@@ -538,7 +545,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		mapsLRU:         list.New(),
 		mapLoads:        make(map[string]*mapLoad),
 		stageID:         uniqueStageID(),
+		prefetchSlots:   make(chan struct{}, maxPrefetchBatches),
 	}
+	// Derive the prefetch context from a background context: it must outlive the
+	// List call that queued the work and is stopped by Shutdown.
+	f.prefetchCtx, f.cancelPrefetch = context.WithCancel(context.Background())
 
 	// When rooted at a subdirectory, sidecars for the root entry itself and for
 	// its ancestors live outside the wrapped root. Open the wrapped remote at
@@ -845,7 +856,7 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 		}
 	}
 	f.primeNegatives(absent)
-	f.prefetchSidecars(ctx, prefetch)
+	f.prefetchSidecars(prefetch)
 	return out, nil
 }
 
@@ -1530,6 +1541,19 @@ func (f *Fs) Shutdown(ctx context.Context) error {
 	flushErr := f.flushAllPending(ctx)
 	f.stopWriteback()
 	unregisterExitFlush(f)
+
+	// Stop the background prefetch: it only warms a cache, so a listing may
+	// abandon it, but no goroutine may outlive the Fs. The wait is bounded
+	// because a prefetch may be blocked in a remote read.
+	if f.cancelPrefetch != nil {
+		f.cancelPrefetch()
+	}
+	pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	if err := f.waitPrefetch(pctx); err != nil {
+		fs.Debugf(f, "posixmeta: sidecar prefetch still running at shutdown: %v", err)
+	}
+	pcancel()
+
 	if flushErr != nil {
 		fs.CountError(ctx, flushErr)
 	}

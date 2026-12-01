@@ -252,10 +252,18 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
      literal `*.rclonelink` objects and break existing mounts.
 9. **Listing-driven cache priming:**
    * `List` must derive sidecar presence from the raw listing it already has: key
-     every non-sidecar entry as absent for free (`primeNegative`), and prefetch
-     the sidecars that do exist with `prefetch_workers` goroutines (capped at
-     `64*prefetch_workers` entries and 30 s per listing). This is what keeps a
-     `stat` storm after a directory read from costing one remote read per entry.
+     every non-sidecar entry as absent for free (`primeNegatives`, one lock
+     acquisition per listing), and prefetch the sidecars that do exist with
+     `prefetch_workers` goroutines (capped at `64*prefetch_workers` entries, 30 s
+     per batch and `maxPrefetchBatches` = 2 batches in flight). This is what
+     keeps a `stat` storm after a directory read from costing one remote read per
+     entry.
+   * The prefetch runs **in the background** (`prefetchSidecars` + `waitPrefetch`):
+     a listing must never block on remote reads, so a mount's `Readdir` returns
+     immediately and anything the prefetch has not covered yet is read on demand
+     (singleflight merges those reads with the prefetch in flight). `Shutdown`
+     cancels the prefetch context and waits for it, because no goroutine may
+     outlive the `Fs`.
    * `ListR` must delegate to the wrapped `ListR` (falling back to a local
      recursion) and must **not** negative-prime: batched recursive callbacks can
      split a directory, so "no sibling sidecar in this batch" is not proof of
@@ -853,7 +861,9 @@ Uses the upstream `.rclonelink` model (design A in
 * `List` now derives sidecar presence from the listing it already has: entries
   without a `.posixmeta` sibling are cached as absent for free, existing
   sidecars are prefetched with `prefetch_workers` (bounded), so the `stat` storm
-  that follows a directory read is served from the cache.
+  that follows a directory read is served from the cache. The prefetch is
+  background work now (two batches in flight, cancelled by `Shutdown`), so a
+  directory listing no longer waits for remote reads.
 * `resolve` reads the entry's own sidecar first and only walks ancestors for the
   ownership fields it does not override; `inheritedOwner` is shared with
   `buildSparseSidecar` instead of duplicating the walk.

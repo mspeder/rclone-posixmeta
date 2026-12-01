@@ -4,6 +4,7 @@ package posixmeta
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -111,38 +112,77 @@ func (f *Fs) primeNegatives(absRemotes []string) {
 	f.evictCacheLocked("")
 }
 
+// maxPrefetchBatches bounds how many List calls may warm the cache at once. A
+// listing never waits for a prefetch, so the limit protects the remote (and the
+// memory) from an uncapped traversal of many large directories: beyond it the
+// next listing simply skips its prefetch and entries are read on demand.
+const maxPrefetchBatches = 2
+
 // prefetchSidecars warms the sidecar cache for entries whose sidecar appeared in
 // a listing, so the stats that follow a directory read are cache hits.
 //
-// The work is bounded both in concurrency (prefetch_workers) and in total size,
-// and failures are ignored because the on-demand path retries and reports them.
-func (f *Fs) prefetchSidecars(ctx context.Context, absRemotes []string) {
+// It runs in the background: a listing must never wait for remote reads, and
+// anything the prefetch has not covered yet is still read (and reported) by the
+// on-demand path. The work is bounded in concurrency (prefetch_workers), in total
+// size per listing, in the number of batches in flight, and by Shutdown.
+func (f *Fs) prefetchSidecars(absRemotes []string) {
 	if f.dirMode {
 		return // one map read already covers the whole directory
 	}
 	n := f.opt.PrefetchWorkers
-	if n <= 0 || len(absRemotes) == 0 || f.opt.CacheTTL <= 0 {
+	if n <= 0 || len(absRemotes) == 0 || f.opt.CacheTTL <= 0 || f.prefetchSlots == nil {
 		return
 	}
 	if n > len(absRemotes) {
 		n = len(absRemotes)
 	}
-	// A directory with thousands of sidecars is rare; cap the work so a listing
-	// never stalls for long. Entries beyond the cap are read on demand.
+	// A directory with thousands of sidecars is rare; cap the work so one
+	// listing cannot queue an unbounded number of reads. Entries beyond the cap
+	// are read on demand.
 	if limit := 64 * n; len(absRemotes) > limit {
 		absRemotes = absRemotes[:limit]
 	}
 
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
+	select {
+	case f.prefetchSlots <- struct{}{}:
+	default:
+		fs.Debugf(f, "posixmeta: %d sidecar prefetch batches already running; leaving %d sidecars to on-demand reads",
+			maxPrefetchBatches, len(absRemotes))
+		return
+	}
 
-	// Failures are ignored: the on-demand path retries them and reports them.
-	_ = runParallel(pctx, absRemotes, n, func(ctx context.Context, absRemote string) error {
-		if _, err := f.getSidecarAbs(ctx, absRemote); err != nil {
-			fs.Debugf(f, "posixmeta: sidecar prefetch %q failed: %v", absRemote, err)
-		}
+	f.prefetchBG.Add(1)
+	go func() {
+		defer f.prefetchBG.Done()
+		defer func() { <-f.prefetchSlots }()
+
+		ctx, cancel := context.WithTimeout(f.prefetchCtx, 30*time.Second)
+		defer cancel()
+		// Failures are ignored: the on-demand path retries them and reports them.
+		_ = runParallel(ctx, absRemotes, n, func(ctx context.Context, absRemote string) error {
+			if _, err := f.getSidecarAbs(ctx, absRemote); err != nil && !errors.Is(err, context.Canceled) {
+				fs.Debugf(f, "posixmeta: sidecar prefetch %q failed: %v", absRemote, err)
+			}
+			return nil
+		})
+	}()
+}
+
+// waitPrefetch blocks until the background prefetches queued so far have
+// finished, or ctx is done. List does not wait for them; this is for Shutdown and
+// tests.
+func (f *Fs) waitPrefetch(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		f.prefetchBG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
 		return nil
-	})
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // evictCacheLocked enforces cache_max_entries and cache_max_size by dropping

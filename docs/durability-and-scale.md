@@ -29,7 +29,7 @@ discovers (`fs.Shutdowner`, `fs.ListRer`, `fs.ChangeNotifier`, `fs.Copier`,
 
 | Problem | Fix |
 | --- | --- |
-| Every `stat` after a directory read cost one remote read per entry, and one per ancestor for ownership inheritance. | `List` derives the `.posixmeta.*` sibling set from the listing it already has: entries without a sidecar are cached as "absent" for free, existing sidecars are prefetched with `prefetch_workers` (capped at `64*prefetch_workers` entries and 30s per listing). |
+| Every `stat` after a directory read cost one remote read per entry, and one per ancestor for ownership inheritance. | `List` derives the `.posixmeta.*` sibling set from the listing it already has: entries without a sidecar are cached as "absent" for free, existing sidecars are prefetched in the background with `prefetch_workers` (capped at `64*prefetch_workers` entries, 30s per listing and two listings in flight), so the listing itself never waits for remote reads. |
 | `resolve` walked every ancestor before reading the entry's own sidecar. | The entry's sidecar is read first; ancestors are only consulted for the ownership fields it does not override. `buildSparseSidecar` reuses the same `inheritedOwner` helper instead of duplicating the walk. |
 | A cold cache with many concurrent stat calls produced a burst of identical remote reads. | `getSidecarAbs` coalesces concurrent reads of the same path (singleflight). |
 | Corrupt sidecars were re-read (and re-logged) forever, and an arbitrarily large object would be loaded into memory. | Reads are limited to 1 MiB (`maxSidecarSize`); corrupt, oversized and future-schema (`"v" > 1`) sidecars are counted once, logged, treated as absent, and cached as absent. |
@@ -181,10 +181,13 @@ the affected paths log and/or count errors.
    `flushPrefixPending` flushes that parent map explicitly (it is what makes
    `DirMove` persist a moved directory's own metadata), and the rest is safe
    because a map write always serialises the current in-memory map state.
-8. **Prefetch is synchronous inside `List`.** A directory containing many
-   sidecars delays that listing by up to `64 * prefetch_workers` fetches
-   (hard-capped at 30 s); the rest are read on demand. *Workaround:*
-   `prefetch_workers = 0` disables prefetch (absence priming stays free).
+8. **Prefetch is background work with a fixed budget.** `List` does not wait for
+   it: at most two listings prefetch at a time (`maxPrefetchBatches`), each capped
+   at `64 * prefetch_workers` sidecars and 30 s, and a listing beyond that limit
+   leaves its sidecars to on-demand reads. A lookup that races an unfinished
+   prefetch is served by the on-demand path (singleflight merges it with the read
+   already in flight), so the residual cost is latency, never correctness.
+   `Shutdown` cancels the prefetches and waits up to 5 s for them to notice.
 9. **The exit flush is bounded and not retried.** `flushAllPending` runs once
    with a 30 s context on shutdown/atexit; a slow or failing remote can lose the
    tail, which is logged (`posixmeta: could not flush N sidecar update(s) on
