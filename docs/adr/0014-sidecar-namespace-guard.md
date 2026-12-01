@@ -48,6 +48,24 @@ is the whole directory's metadata, including the layout declaration for the root
    up as a real object name, and a value that is not a single plain path
    component would make the reserved names ambiguous or resolve outside the
    directory they belong to.
+4. **Every mutator rejects the reserved namespace, not just `Put`.** `Put` was the
+   only guarded entry point, but the VFS reaches `Move` (`rename`), `DirMove`
+   (`mv` of a directory), `Copy` (`cp -p`) and `Mkdir`/`MkdirMetadata` (`mkdir`,
+   `copy --metadata`), and each of them can name a reserved destination. On an
+   `--allow-other` mount a user therefore had a complete forgery path: upload
+   JSON as `evil.txt`, `rename` it to `.posixmeta.victim`, and the backend parses
+   it as the victim's attributes (`dir` layout: overwrite a whole directory map,
+   root layout declaration included). `Fs.rejectReserved` is now called from
+   `Put`, `Move`, `Copy`, `DirMove`, `Mkdir` and `MkdirMetadata`, and the
+   proxied-link path (`moveLink`, `copyLink`, `storeLink`) applies it to the
+   link's base name — the sidecar that stores the link — and refuses an empty
+   base (`pm:.rclonelink` would mean the root's own sidecar).
+5. **Link targets are validated on every path.** `validateLinkTarget` (non-empty,
+   no NUL, at most `maxLinkTargetSize`) is shared by the `.rclonelink` upload and
+   by `applyPOSIXAttrs`, so `backend setmeta -o symlink=`/`SetMetadata` can no
+   longer persist a target that a `readlink` would have to truncate or reject.
+   Renaming a link onto itself is a no-op instead of writing and then deleting the
+   sidecar that *is* the link.
 
 ## Consequences
 
@@ -58,6 +76,12 @@ is the whole directory's metadata, including the layout declaration for the root
   of the remote at the infrastructure level; on a shared `--allow-other` mount,
   `--metadata-permissions` (on by default with `--metadata-push`) is what keeps
   one mount user out of another's entries.
+* The guard is only as complete as its call sites. Adding a mutator that can
+  create, rename or copy an object into the reserved namespace without calling
+  `rejectReserved` reopens the hole; the invariant is pinned by
+  `TestMutatorsRejectReservedNames` (both layouts, every mutator),
+  `TestProxyLinkRejectsReservedAndEmptyDestinations` and
+  `test_cli_reserved_namespace_rejected_by_every_mutator`.
 * `hide_sidecars = false` remains a read-only convenience; it can no longer be
   used to upload sidecars directly. Writing metadata is done through
   `Put`+metadata, `MkdirMetadata`, `backend setmeta` or `chmod`/`chown` through a

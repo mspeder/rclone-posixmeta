@@ -80,7 +80,24 @@ Forwarded to the wrapped backend, with sidecar bookkeeping around them:
 * The reserved sidecar namespace is backend-owned: `Put` rejects `<prefix>`,
   `<prefix>.*` unconditionally (independently of `hide_sidecars`, which is a
   display policy), and `sidecar_prefix` is validated as a single plain path
-  component at startup (`docs/adr/0014-sidecar-namespace-guard.md`).
+  component at startup (`docs/adr/0014-sidecar-namespace-guard.md`). The same
+  guard runs on every mutator that can name a destination - `Move`, `Copy`,
+  `DirMove`, `Mkdir`, `MkdirMetadata` and the proxied-link path - because a
+  payload renamed onto `.posixmeta.<entry>` *is* that entry's metadata.
+* Directory maps: a failed sidecar move publishes the destination key before
+  dropping the source key (and a failed move no longer deletes the destination
+  metadata), so a transient write error cannot lose an entry's attributes;
+  `rmdirMap` classifies the listing before removing anything, so a failed `rmdir`
+  of a non-empty directory cannot delete its children's map; `ListR` loads and
+  scans each directory map once (a directory holding only proxied links is now
+  listed at all); `f.mapBytes` follows updates and reloads, so `cache_max_size`
+  stays meaningful; a map load that another caller cancelled is retried instead
+  of being reported to every concurrent reader; and a failed synchronous sidecar
+  write no longer leaves its optimistic cache entry behind.
+* Map staging objects are only recognised with their prefix (`<prefix>.tmp`,
+  `<prefix>.tmp.<id>`). Before, a user object named `.tmp` or `.tmp.<anything>`
+  matched, and `repair -o dry_run=false` (which removes staging objects by
+  default) and the `Rmdir` fallback both deleted it.
 * The parallel helpers (`flushAllPending`, `flushAllMaps`, prefetch and link
   resolution) share one `runParallel` implementation. The hand-rolled copies
   released a worker slot on the `ctx.Done()` branch that they had not acquired,
@@ -253,6 +270,36 @@ the affected paths log and/or count errors.
     object, which a later `repair --remove-orphans` cleans up. *Workaround:* use
     `writeback_delay = 0` (synchronous map writes) in scripts that create and
     immediately remove directories, or accept the extra object.
+
+20. **The `sparse` layout fails open on a sidecar it cannot use.** An unparsable,
+    oversized (> 1 MiB) or future-schema `<prefix>.<entry>` sidecar is counted,
+    logged and treated as absent, so the entry resolves its inherited/default
+    attributes and the mount keeps working. The `dir` layout fails closed
+    (`on_corrupt = error` by default, `warn` to serve defaults but still refuse
+    writes). The asymmetry is deliberate - the aggregate layout is one object for
+    a whole directory, where silently dropping metadata would hide an entire
+    tree's attributes, while a sparse sidecar only ever describes one entry - but
+    it does mean corrupt *sparse* metadata is invisible to `getattr` beyond the
+    log line and the `corrupt` counter. `rclone backend repair` only handles
+    `dir` maps; for `sparse` the documented recovery is to delete the bad sidecar
+    (`rclone deletefile`) and set the metadata again. Verify with
+    `rclone lsjson --metadata` on a fresh process (the cache would otherwise hide
+    it).
+21. **`repair` refuses a map it cannot read instead of resetting it.** A map
+    larger than `map_max_bytes` or holding more entries than `map_max_entries`
+    cannot be loaded, so nothing can be salvaged from it; the report lists it
+    under `skipped` and only `-o reset=true` drops it (quarantining the original
+    first). That is intentional - a map is a whole directory's metadata - but it
+    means a remote whose `map_max_bytes` is smaller than its real maps needs an
+    operator decision rather than an automatic fix.
+22. **`repair` is not safe against a *live* mount of the same remote.** It flushes
+    its own pending updates and drops its own caches, but another process (or a
+    running `rclone mount`) can rewrite the same map while repair scans it, and
+    repair then writes back the snapshot it read (quarantine keeps the original
+    bytes, so nothing is unrecoverable). Run repair on an unmounted remote, or
+    accept that concurrent metadata changes may need a second pass. The same
+    applies to `rclone rc backend/command command=repair` on a serving mount: it
+    is available, but it is not transactionally isolated from traffic.
 
 
 ## 4. Operating a long-lived mount

@@ -132,7 +132,8 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
    * Never persist a zero-value `btime`: Go's zero time and the Unix epoch (`1970-01-01T00:00:00Z`, what rclone's local backend reports from `statx` for filesystems without birth-time support) are treated as absent on read and write, so they are never reported or resurrected by a later update. `store_btime = false` (default `true`) disables btime persistence entirely; an existing stored btime is still reported until the entry's next metadata write drops it. See `docs/adr/0013-btime-storage-policy.md`.
 3. **Sidecar Hiding & Lifecycle Coupling:**
    * When `hide_sidecars = true` (default), `List` and `NewObject` must filter out any path whose last component is `sidecar_prefix` or starts with `<sidecar_prefix>.`, and `Put` must **always** reject direct writes to sidecar paths — the guard does not depend on `hide_sidecars`, which is only a display policy
-     (`docs/adr/0014-sidecar-namespace-guard.md`). `sidecar_prefix` itself must be a single plain path component (no `/`, NUL, `.`/`..`, or surrounding whitespace). Sidecars are named `<prefix>.<name>` next to their entry (`dir/file` -> `dir/.posixmeta.file`). The one exception is the remote's own root (an `Fs` with no subpath, e.g. `remote = raw:/srv/store` mounted as `pm:`): it has no name, so its sidecar is the bare prefix *inside* it (`/srv/store/.posixmeta`), never in `/srv`. A subpath root keeps the normal form (`pm:dir` -> `<base>/.posixmeta.dir`) (`docs/adr/0009-sidecar-prefix-naming.md`).
+     (`docs/adr/0014-sidecar-namespace-guard.md`). The same guard must run on every mutator that can name a destination — `Move`, `Copy`, `DirMove`, `Mkdir`, `MkdirMetadata` and the proxied-link path (`moveLink`/`copyLink`/`storeLink`, on the link's base name, plus its empty-name and self-rename cases) — because a payload renamed onto `.posixmeta.<entry>` *is* that entry's metadata (`Fs.rejectReserved`, `TestMutatorsRejectReservedNames`, `TestProxyLinkRejectsReservedAndEmptyDestinations`, `test_cli_reserved_namespace_rejected_by_every_mutator`). `sidecar_prefix` itself must be a single plain path component (no `/`, NUL, `.`/`..`, or surrounding whitespace). Sidecars are named `<prefix>.<name>` next to their entry (`dir/file` -> `dir/.posixmeta.file`). The one exception is the remote's own root (an `Fs` with no subpath, e.g. `remote = raw:/srv/store` mounted as `pm:`): it has no name, so its sidecar is the bare prefix *inside* it (`/srv/store/.posixmeta`), never in `/srv`. A subpath root keeps the normal form (`pm:dir` -> `<base>/.posixmeta.dir`) (`docs/adr/0009-sidecar-prefix-naming.md`).
+   * Map staging objects are recognised **only** with their prefix: `isMapStagingName` requires `<prefix>` before `<prefix>.tmp` / `<prefix>.tmp.<id>`, so a user object named `.tmp`/`.tmp.<anything>` is never treated as scratch space and deleted.
    * `Move`, `DirMove`, `Remove`, `Rmdir`, and `Purge` must keep sidecars synchronized (moving or deleting `.posixmeta.<entry>` alongside `<entry>`, never deleting a sidecar that stores a proxied symlink during orphan cleanup).
    * With `sidecar_layout = dir` the reserved namespace is the bare `<prefix>`
      (the directory map), `<prefix>.tmp.<id>` (its staging objects) and
@@ -332,7 +333,12 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
    * `rclone backend repair` is the only supported recovery: dry run unless
      `-o dry_run=false -o confirm=REPAIR`, quarantine `<prefix>.corrupt.<ts>`
      before writing, salvage or reset, drop invalid entries, optionally remove
-     orphan keys, remove stale `<prefix>.tmp`. It never converts layouts.
+     orphan keys, remove stale `<prefix>.tmp`. It never converts layouts. A map
+     it cannot *read* (over `map_max_bytes`/`map_max_entries`) is never reset
+     implicitly: it is reported under `skipped` and only `-o reset=true` drops
+     it; salvaged entries are validated before they are written back
+     (`TestDirLayoutRepairRefusesOversizedMap`,
+     `TestDirLayoutRepairValidatesSalvage`).
    * `proxy_links` stores the target in the entry's map key and
      `List`/`ListR`/`NewObject` synthesise the `<name>.rclonelink` object from
      it. `sparse` remains the default; do not change it.
