@@ -359,6 +359,10 @@ type Fs struct {
 	cacheBytes int64      // sum of cacheEntry.size over cache
 	cacheStat  cacheStats
 	reads      map[string]*inflightRead
+	// corruptSidecars counts sparse sidecars that could not be used (corrupt,
+	// oversized or future schema). The sparse layout fails open, so this is the
+	// only aggregate signal that stored metadata is being ignored.
+	corruptSidecars uint64
 
 	// dir layout: cache and writeback state of the per-directory maps
 	dirMode        bool
@@ -502,7 +506,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		if opt.SidecarLayout == layoutDir {
 			sc, _, scErr = readMapEntryRaw(ctx, probeFs, opt.SidecarPrefix, probeTarget)
 		} else {
-			sc, _, scErr = readSidecarObject(ctx, probeFs, sidecarPathFor(opt.SidecarPrefix, probeTarget))
+			sc, _, _, scErr = readSidecarObject(ctx, probeFs, sidecarPathFor(opt.SidecarPrefix, probeTarget))
 		}
 		if scErr == nil && sc != nil && sc.Symlink != "" {
 			parent := parentRemote(root)
@@ -1270,7 +1274,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if po, ok := src.(*posixObject); ok {
 		sc, modTime, err = po.f.getSidecarInfoAbs(ctx, joinRootRemote(po.f.root, src.Remote()))
 	} else {
-		sc, modTime, err = readSidecarObject(ctx, srcBase, f.sidecarRemote(srcAbs))
+		sc, modTime, _, err = readSidecarObject(ctx, srcBase, f.sidecarRemote(srcAbs))
 	}
 	if err != nil {
 		return nil, err

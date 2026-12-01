@@ -108,9 +108,18 @@ func (f *Fs) getSidecarInfoAbs(ctx context.Context, absRemote string) (*sidecarD
 // readSidecarAbs reads and parses one sidecar from the wrapped base remote and
 // primes the cache with the result (including negative results).
 func (f *Fs) readSidecarAbs(ctx context.Context, absRemote string) (*sidecarData, time.Time, error) {
-	sc, modTime, err := readSidecarObject(ctx, f.base, f.sidecarRemote(absRemote))
+	sc, modTime, unusable, err := readSidecarObject(ctx, f.base, f.sidecarRemote(absRemote))
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+	if unusable {
+		// The sparse layout fails open (the entry resolves its inherited/
+		// default attributes instead of erroring), so this counter is the only
+		// aggregate signal that stored metadata is being ignored. See
+		// `backend cachestats`.
+		f.mu.Lock()
+		f.corruptSidecars++
+		f.mu.Unlock()
 	}
 	f.putCacheAt(absRemote, sc, modTime)
 	return sc, modTime, nil
@@ -118,23 +127,24 @@ func (f *Fs) readSidecarAbs(ctx context.Context, absRemote string) (*sidecarData
 
 // readSidecarObject reads and parses the sidecar at scPath from base.
 //
-// It returns (nil, time.Time{}, nil) when the sidecar does not exist or is
-// unusable (corrupt, truncated or written by a newer schema); those cases are
-// logged and counted instead of making every stat on the entry fail. Otherwise
-// it also returns the sidecar object's modification time.
-func readSidecarObject(ctx context.Context, base fs.Fs, scPath string) (*sidecarData, time.Time, error) {
+// It returns (nil, time.Time{}, true, nil) when the sidecar is unusable
+// (corrupt, truncated or written by a newer schema); those cases are logged and
+// counted instead of making every stat on the entry fail, and the caller is told
+// so with unusable=true (a real sidecar that is merely absent returns false).
+// Otherwise it also returns the sidecar object's modification time.
+func readSidecarObject(ctx context.Context, base fs.Fs, scPath string) (sc *sidecarData, modTime time.Time, unusable bool, err error) {
 	scObj, err := base.NewObject(ctx, scPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrorObjectNotFound) {
-			return nil, time.Time{}, nil
+			return nil, time.Time{}, false, nil
 		}
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
-	modTime := scObj.ModTime(ctx)
+	modTime = scObj.ModTime(ctx)
 
 	rc, err := scObj.Open(ctx)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
 	defer func() { _ = rc.Close() }()
 
@@ -142,28 +152,28 @@ func readSidecarObject(ctx context.Context, base fs.Fs, scPath string) (*sidecar
 	// object (which would be corrupt or hostile) into memory.
 	raw, err := io.ReadAll(io.LimitReader(rc, maxSidecarSize+1))
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
 	if int64(len(raw)) > maxSidecarSize {
 		err = fmt.Errorf("sidecar %q is larger than %d bytes", scPath, maxSidecarSize)
 		fs.CountError(ctx, err)
 		fs.Errorf(nil, "posixmeta: %v; ignoring it", err)
-		return nil, time.Time{}, nil
+		return nil, time.Time{}, true, nil
 	}
 
 	var parsed sidecarData
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		fs.CountError(ctx, err)
 		fs.Errorf(nil, "posixmeta: corrupt sidecar JSON at %q: %v; ignoring it", scPath, err)
-		return nil, time.Time{}, nil
+		return nil, time.Time{}, true, nil
 	}
 	if parsed.Version > sidecarSchemaVersion {
 		err := fmt.Errorf("sidecar %q has schema version %d, newer than supported %d", scPath, parsed.Version, sidecarSchemaVersion)
 		fs.CountError(ctx, err)
 		fs.Errorf(nil, "posixmeta: %v; ignoring it", err)
-		return nil, time.Time{}, nil
+		return nil, time.Time{}, true, nil
 	}
-	return &parsed, modTime, nil
+	return &parsed, modTime, false, nil
 }
 
 // resolve computes the effective POSIX attributes for remote.

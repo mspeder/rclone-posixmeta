@@ -496,6 +496,21 @@ func TestResolveIgnoresUnusableSidecars(t *testing.T) {
 			t.Fatalf("resolve(%s) mode=%o hasMode=%v, want default 0644", remote, res.mode, res.hasMode)
 		}
 	}
+
+	// Both unusable sidecars were counted, so `cachestats` (and rclone's error
+	// count) can show that metadata exists but is being ignored. Without it the
+	// fail-open behaviour is invisible: the entry merely resolves to defaults.
+	stats, err := f.Command(ctx, "cachestats", nil, nil)
+	if err != nil {
+		t.Fatalf("Command(cachestats): %v", err)
+	}
+	m, ok := stats.(map[string]any)
+	if !ok {
+		t.Fatalf("Command(cachestats) returned %T, want map[string]any", stats)
+	}
+	if got := m["corrupt_sidecars"]; got != uint64(2) {
+		t.Fatalf("cachestats corrupt_sidecars = %v, want 2", got)
+	}
 }
 
 func TestMkdirMetadataStoresSidecar(t *testing.T) {

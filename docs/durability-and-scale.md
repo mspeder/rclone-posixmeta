@@ -280,7 +280,10 @@ the affected paths log and/or count errors.
     a whole directory, where silently dropping metadata would hide an entire
     tree's attributes, while a sparse sidecar only ever describes one entry - but
     it does mean corrupt *sparse* metadata is invisible to `getattr` beyond the
-    log line and the `corrupt` counter. `rclone backend repair` only handles
+    log line and the counter: `cachestats` (and the `monitoring` section below)
+    reports it as `corrupt_sidecars`, and each occurrence is logged at `ERROR:`
+    plus counted in rclone's error counter, so a mount cannot fail open without
+    leaving a trace. `rclone backend repair` only handles
     `dir` maps; for `sparse` the documented recovery is to delete the bad sidecar
     (`rclone deletefile`) and set the metadata again. Verify with
     `rclone lsjson --metadata` on a fresh process (the cache would otherwise hide
@@ -421,6 +424,8 @@ Mount with `--metadata-push --vfs-links --vfs-cache-mode writes` (or `full`).
 | `written` / `failed_writes` / `retried_writes` | `failed_writes` 0 or stagnant | Each failure is retried with backoff; a growing `failed_writes` means uploads are failing (permissions, quota, network). |
 | `overflow_writes` | 0 | Updates persisted synchronously because `pending_max_entries` was reached: raise the cap or `writeback_workers`. |
 | `last_write_error` | empty | Last writeback error, kept for diagnosis after the retries succeed. |
+| `corrupt_sidecars` | 0 | Sparse sidecars that could not be used (corrupt, oversized or future schema) and were ignored — the entry then serves its inherited/default attributes. Non-zero means stored metadata is being silently bypassed: see residual 20 for the recovery. |
+| `maps` / `maps_bytes` / `corrupt_maps` / `dirty_maps` | `corrupt_maps` 0 | `dir` layout only: cached maps, their bytes, maps that cannot be read (fail closed) and maps with unflushed updates. |
 
 The message `ERROR internal error: no overview data found for "posixmeta"` is a
 benign upstream docs-lookup warning (see `AGENTS.md`).

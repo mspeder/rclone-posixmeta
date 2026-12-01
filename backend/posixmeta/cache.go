@@ -355,6 +355,7 @@ func (f *Fs) cacheStatsSnapshot() map[string]any {
 		"maps":             len(f.maps),
 		"maps_bytes":       f.mapBytes,
 		"corrupt_maps":     corruptMaps,
+		"corrupt_sidecars": f.corruptSidecars,
 		"dirty_maps":       dirtyMaps,
 		"hits":             f.cacheStat.hits,
 		"misses":           f.cacheStat.misses,

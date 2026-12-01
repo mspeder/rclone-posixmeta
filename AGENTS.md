@@ -172,7 +172,10 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
    * `rclone backend cachestats pm:` reports occupancy (`entries`, `bytes`, caps,
      `pending_writes`, `inflight_writes`) and health (`hits`/`misses`/
      `evictions`, `written`, `failed_writes`, `retried_writes`,
-     `overflow_writes`, `last_write_error`). A standalone CLI process always
+     `overflow_writes`, `last_write_error`, `corrupt_sidecars`). `corrupt_sidecars`
+     counts sparse sidecars that were unusable and ignored (the sparse layout
+     fails open, so it is the only aggregate signal that stored metadata is
+     bypassed). A standalone CLI process always
      starts with an empty cache; to observe a live mount's cache, start the mount
      with `--rc` and call `rclone rc backend/command command=cachestats fs=pm:`
      (the mount's `fs/cache` entry is reused).

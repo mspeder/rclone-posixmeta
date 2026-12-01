@@ -562,6 +562,16 @@ fusermount -uz /mnt/pcloud     # lazy unmount; prefer the clean path above
 * **Trash-only deletion.** `rclone cleanup` on pCloud needs `username`/
   `password` (obscured) because that API does not accept OAuth; see
   `./rclone-posixmeta help backend pcloud`.
+* **Corrupt metadata fails open in the default (`sparse`) layout.** A sidecar
+  that cannot be parsed (truncated upload, a newer schema, or an object over
+  1 MiB) is logged at `ERROR:`, counted in rclone's error counter and reported as
+  `corrupt_sidecars` by `cachestats`; the entry then serves its
+  `default_*_mode`/inherited attributes instead of failing the `stat`. Because
+  the mount runs with `default_permissions`, that means the *default* permissions
+  are enforced, which can be wider than the recorded ones (e.g. a recorded `0600`
+  file appearing as `0644`). Watch `corrupt_sidecars` if metadata matters, or use
+  `sidecar_layout = dir`, which fails closed (reads for that directory error and
+  mutations are refused until `rclone backend repair` runs).
 * **Accepted residuals** (no atomic payload+sidecar pair, memory-only debounce
   queue, `preserve` overwrite semantics) are listed in
   [`docs/durability-and-scale.md`](durability-and-scale.md). Set
@@ -579,6 +589,7 @@ fusermount -uz /mnt/pcloud     # lazy unmount; prefer the clean path above
 | `stat` shows `666`/`777` or ignores saved modes | You mounted the `crypt` remote instead of the `posixmeta` one, or forgot `--metadata-push`, or the sidecar is absent and `default_*_mode` applies. |
 | `ln -s`: `Operation not supported` / `readlink` empty | Add `--vfs-links`. |
 | `chmod` works, then reverts after a rewrite | `overwrite_metadata = reset` is dropping the sidecar on VFS re-upload; use `preserve` (default). |
+| `stat` shows default modes although modes were saved; log says `corrupt sidecar JSON` or `sidecar ... is larger than 1048576 bytes` | A sparse sidecar is unreadable and is being ignored (fail-open, see §11). `cachestats` shows `corrupt_sidecars > 0`. Inspect it with `rclone cat pm:.posixmeta.<name>` (through the `crypt` remote, which decrypts it), then either fix it, or remove it with `rclone deletefile pm:.posixmeta.<name>` and re-apply the metadata (`backend setmeta`). Nothing else is affected: one bad sidecar only ever describes one entry. |
 | `chown`: `Operation not permitted` | Changing to another uid needs `sudo` (`CAP_CHOWN`); an unprivileged user can only change the group to one it belongs to. `sudo` itself only works if the mount was created with `--allow-other` (see the next row). Use `backend setmeta` for arbitrary owners. |
 | `sudo chmod`/`sudo chown`: `Operation not permitted` or `Permission denied` | The mount was created without `--allow-other`. A FUSE mount only accepts requests whose uid *and* gid match `user_id=`/`group_id=` in `/proc/self/mounts`; `fuse_setattr()` returns `EACCES` for `sudo` (and for any other account) before rclone runs, even though root has `CAP_FOWNER`. Remount with `--allow-other` (+ `user_allow_other` in `/etc/fuse.conf`), repair with `backend setmeta`, or mount as root. `--metadata-permissions=false` does not help. |
 | `.posixmeta` / `.posixmeta.*` visible in `/mnt/pcloud` | `hide_sidecars` is false or the wrong remote is mounted. Sidecars are only hidden when the mount goes through `posixmeta`. |
