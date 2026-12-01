@@ -81,11 +81,30 @@ once: a directory with 10 000 overridden entries costs one object and one read.
   `cache_max_entries`/`cache_max_size`, single-flight loads). Mutations update
   the in-memory map and bump its generation; the debounced writer serialises
   whole snapshots, one in flight per map (`mapState.wmu` plus generation
-  comparison), through a staging object `<prefix>.tmp` and a server-side `Move`
-  when the wrapped backend has one. Consecutive updates in one directory
-  therefore coalesce into a single upload, and an unchanged map writes nothing.
+  comparison), through a staging object and a server-side `Move` when the
+  wrapped backend has one. Consecutive updates in one directory therefore
+  coalesce into a single upload, and an unchanged map writes nothing.
+* **Staging objects are unique per write** (`<prefix>.tmp.<instance>-<seq>`,
+  where the instance id is random per `Fs`). A fixed staging name is unsafe: a
+  client shares the remote with other processes (a mount plus a CLI, or two
+  hosts), so two writers could upload to, and rename, the same object — a lost
+  update, a torn document, or `rename … .tmp: no such file`. The staging object
+  is removed when the upload or the `Move` fails, and `repair` removes leftovers
+  (`remove_temp`, `<prefix>.tmp.*` older than `min_age`).
+* **The layout declaration is a normal map write.** `ensureRootMap` runs before
+  the first map write of the process and, instead of uploading a hard-coded
+  empty document, forces one write of the root map's *state*
+  (`mapWriteForce("")`): it shares the root map's `wmu`, so concurrent
+  declarations collapse into a single upload, and a declaration can never
+  overwrite root attributes another goroutine applied at the same time. When the
+  root map exists already, the forced write finds the state clean and uploads
+  nothing; when it is unusable (corrupt), the declaration is skipped with a
+  debug log so an unrelated directory's write still succeeds (the root itself
+  keeps failing closed).
 * **Ordering.** Dirty map state is never evicted, never reloaded, and never
-  discarded by cache invalidation; `quiesceAbs`/`quiescePrefix` cancel queued
+  discarded by cache invalidation; a load that completes after the state changed
+  (an update applied or flushed meanwhile) keeps the in-memory state instead of
+  adopting the older snapshot. `quiesceAbs`/`quiescePrefix` cancel queued
   timers and wait for an in-flight write before destructive operations, and
   `Rmdir` first removes the directory's own map object (which would otherwise
   make the directory non-empty) and restores it if the removal fails.
@@ -94,8 +113,8 @@ once: a directory with 10 000 overridden entries costs one object and one read.
   `<prefix>.corrupt.<RFC3339>` before replacing it, salvages the longest
   parseable run of entries (`salvage`, default) or empties it (`reset`), drops
   invalid names/values, optionally removes keys whose payload vanished
-  (`remove_orphans`), and removes stale `<prefix>.tmp` staging objects older than
-  `min_age`. It never converts layouts.
+  (`remove_orphans`), and removes stale `<prefix>.tmp.<id>` staging objects older
+  than `min_age`. It never converts layouts.
 * **Symlinks compose unchanged.** `proxy_links = true` stores the target in the
   entry's key, and `List`/`ListR`/`NewObject` synthesise `<name>.rclonelink` from
   the map — one encrypted object for the whole directory of links.

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -132,6 +133,11 @@ func init() {
 				Default: false,
 			},
 			{
+				Name:    "store_btime",
+				Help:    "Persist btime in sidecars. When false, btime is accepted but never written and a stored btime is dropped by the next metadata update. A zero birth time (the Unix epoch, as reported for filesystems without btime support) is never stored, even when this is true.",
+				Default: true,
+			},
+			{
 				Name:    "sidecar_prefix",
 				Help:    "Prefix used to name sidecars in the same directory as their entry: `<prefix>.<name>`. The base root entry, which has no name, uses the bare prefix.",
 				Default: defaultSidecarPrefix,
@@ -236,6 +242,7 @@ type Options struct {
 	DefaultGID         int           `config:"default_gid"`
 	InheritParentOwner bool          `config:"inherit_parent_owner"`
 	InheritParentMode  bool          `config:"inherit_parent_mode"`
+	StoreBTime         bool          `config:"store_btime"`
 	SidecarPrefix      string        `config:"sidecar_prefix"`
 	SidecarLayout      string        `config:"sidecar_layout"`
 	OnCorrupt          string        `config:"on_corrupt"`
@@ -364,6 +371,8 @@ type Fs struct {
 	mapBytes       int64
 	mapLoads       map[string]*mapLoad
 	rootMapEnsured bool
+	stageID        string        // random per-Fs identifier for staging object names
+	stageSeq       atomic.Uint64 // unique suffix for staging objects of map writes
 
 	pending   map[string]*pendingWrite // absRemote -> latest debounced update
 	inflight  map[string]uint64        // absRemote -> generation being persisted
@@ -532,6 +541,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		maps:            make(map[string]*mapState),
 		mapsLRU:         list.New(),
 		mapLoads:        make(map[string]*mapLoad),
+		stageID:         uniqueStageID(),
 	}
 
 	// When rooted at a subdirectory, sidecars for the root entry itself and for
@@ -1767,7 +1777,9 @@ func (f *Fs) resolve(ctx context.Context, remote string, isDir bool) (resolvedMe
 			res.symlink = sc.Symlink
 		}
 		if sc.BTime != "" {
-			if t, err := time.Parse(time.RFC3339Nano, sc.BTime); err == nil {
+			// A zero-value btime (the epoch) means "unknown" and is never
+			// reported, even when an older sidecar still carries it.
+			if t, err := time.Parse(time.RFC3339Nano, sc.BTime); err == nil && !zeroBTime(t) {
 				res.btime = t
 				res.hasBTime = true
 			}
@@ -1934,7 +1946,7 @@ func (f *Fs) buildSparseSidecar(ctx context.Context, remote string, isDir bool, 
 		sc.Symlink = desired.symlink
 		hasAny = true
 	}
-	if desired.hasBTime && !desired.btime.IsZero() {
+	if f.opt.StoreBTime && desired.hasBTime && !zeroBTime(desired.btime) {
 		sc.BTime = desired.btime.UTC().Format(time.RFC3339Nano)
 		hasAny = true
 	}
@@ -3086,6 +3098,14 @@ func parseOctalMode(s string, fallback os.FileMode) (os.FileMode, error) {
 	return os.FileMode(val) & 0o7777, nil
 }
 
+// zeroBTime reports whether t means "no birth time": Go's zero time or the Unix
+// epoch, which is what backends without birth-time support report (rclone's
+// local backend formats statx's zero stx_btime as 1970-01-01T00:00:00Z). Such a
+// value is never persisted in a sidecar.
+func zeroBTime(t time.Time) bool {
+	return t.IsZero() || t.Equal(time.Unix(0, 0))
+}
+
 // posixMetadataKeys is the set of metadata keys this backend stores in sidecars.
 var posixMetadataKeys = map[string]struct{}{
 	"mode":    {},
@@ -3169,8 +3189,15 @@ func applyPOSIXAttrs(cur *resolvedMeta, meta fs.Metadata, allowSymlink bool) (to
 				if perr != nil {
 					return false, nil, fmt.Errorf("posixmeta: invalid btime %q: %w", v, perr)
 				}
-				cur.btime = bt
-				cur.hasBTime = true
+				if zeroBTime(bt) {
+					// The epoch means "unknown": record it as absent instead of
+					// persisting a sidecar field that carries no information.
+					cur.btime = time.Time{}
+					cur.hasBTime = false
+				} else {
+					cur.btime = bt
+					cur.hasBTime = true
+				}
 			}
 			touched = true
 		case "atime", "ctime":

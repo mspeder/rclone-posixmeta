@@ -119,11 +119,12 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
    * If an update reverts all attributes back to defaults/inherited values, `buildSparseSidecar` returns `nil` and the sidecar must be deleted from the wrapped remote.
 2. **Zero `atime` / `ctime` Write Churn:**
    * Never persist `atime` or `ctime` into `.posixmeta` sidecars; `SetMetadata` explicitly ignores them so file reads do not trigger remote sidecar uploads.
+   * Never persist a zero-value `btime`: Go's zero time and the Unix epoch (`1970-01-01T00:00:00Z`, what rclone's local backend reports from `statx` for filesystems without birth-time support) are treated as absent on read and write, so they are never reported or resurrected by a later update. `store_btime = false` (default `true`) disables btime persistence entirely; an existing stored btime is still reported until the entry's next metadata write drops it. See `docs/adr/0013-btime-storage-policy.md`.
 3. **Sidecar Hiding & Lifecycle Coupling:**
    * When `hide_sidecars = true` (default), `List` and `NewObject` must filter out any path whose last component is `sidecar_prefix` or starts with `<sidecar_prefix>.`, and `Put` must reject direct writes to sidecar paths. Sidecars are named `<prefix>.<name>` next to their entry (`dir/file` -> `dir/.posixmeta.file`). The one exception is the remote's own root (an `Fs` with no subpath, e.g. `remote = raw:/srv/store` mounted as `pm:`): it has no name, so its sidecar is the bare prefix *inside* it (`/srv/store/.posixmeta`), never in `/srv`. A subpath root keeps the normal form (`pm:dir` -> `<base>/.posixmeta.dir`) (`docs/adr/0009-sidecar-prefix-naming.md`).
    * `Move`, `DirMove`, `Remove`, `Rmdir`, and `Purge` must keep sidecars synchronized (moving or deleting `.posixmeta.<entry>` alongside `<entry>`, never deleting a sidecar that stores a proxied symlink during orphan cleanup).
    * With `sidecar_layout = dir` the reserved namespace is the bare `<prefix>`
-     (the directory map), `<prefix>.tmp` (its staging object) and
+     (the directory map), `<prefix>.tmp.<id>` (its staging objects) and
      `<prefix>.corrupt.*` (repair quarantines). All of them are hidden,
      `Put` rejects them, and a listing that shows `<prefix>.<name>` is a layout
      mismatch error rather than an entry (invariant 11).
@@ -291,10 +292,19 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
      Degrading silently is a bug.
    * The map is the unit of caching and writeback: TTL/LRU bounded
      `mapState` per directory, single-flight loads, one in-flight whole-map
-     write per map (`mapState.wmu` + generation), staging `<prefix>.tmp` plus a
+     write per map (`mapState.wmu` + generation), staging plus a
      server-side `Move` when available, and a no-op write when nothing changed.
-     Dirty maps are never evicted, reloaded or dropped by invalidation; a reload
-     refreshes the existing state in place so in-flight updates keep working.
+     Staging objects are unique per write (`<prefix>.tmp.<instance>-<seq>`, with
+     a random per-`Fs` instance id), because a fixed name lets two writers — in
+     this process or another one sharing the remote — collide on the same
+     staging object (lost update, torn document, `rename … .tmp: no such file`).
+     The layout declaration is not a separate upload: `ensureRootMap` forces one
+     write of the *root map's state* under its `wmu`, so concurrent declarations
+     collapse into one upload and can never clobber root attributes written
+     concurrently. Dirty maps are never evicted, reloaded or dropped by
+     invalidation; a reload refreshes the existing state in place so in-flight
+     updates keep working, and a load that completes after the state changed is
+     discarded instead of overwriting the newer in-memory state.
    * The engine keys `pending`/`inflight` by `writeUnit(abs)` (the map directory
      in this layout). `quiesceAbs`/`quiescePrefix` cancel timers and wait for an
      in-flight write; `Rmdir` removes the directory's own map object first (it

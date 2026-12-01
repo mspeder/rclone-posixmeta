@@ -9,7 +9,7 @@ package posixmeta
 //     (reset). A map is never converted to another layout.
 //   - invalid entry names/values and, optionally, keys whose payload vanished
 //     (remove_orphans) are dropped.
-//   - stale `<prefix>.tmp` staging objects older than min_age are removed.
+//   - stale `<prefix>.tmp.<id>` staging objects older than min_age are removed.
 //
 // It is a dry run unless `-o dry_run=false -o confirm=REPAIR` is given.
 
@@ -173,7 +173,7 @@ func (f *Fs) repairMap(ctx context.Context, dir string, names map[string]struct{
 	mapPath := f.mapPathOf(absDir)
 
 	if o.removeTemp {
-		f.repairTemp(ctx, mapPath, o.minAge, report, o.dryRun)
+		f.repairTemp(ctx, absDir, o.minAge, report, o.dryRun)
 	}
 
 	raw, _, err := readObjectRaw(ctx, f.base, mapPath, int64(f.opt.MapMaxBytes))
@@ -261,23 +261,30 @@ func (f *Fs) repairMap(ctx context.Context, dir string, names map[string]struct{
 	return nil
 }
 
-// repairTemp removes a stale staging object left behind by an interrupted map
-// write.
-func (f *Fs) repairTemp(ctx context.Context, mapPath string, minAge time.Duration, report *repairReport, dryRun bool) {
-	tmpPath := mapPath + mapTempSuffix
-	obj, err := f.base.NewObject(ctx, tmpPath)
+// repairTemp removes stale staging objects (`<prefix>.tmp.<id>`) left behind by
+// interrupted map writes of the directory.
+func (f *Fs) repairTemp(ctx context.Context, dir string, minAge time.Duration, report *repairReport, dryRun bool) {
+	entries, err := f.base.List(ctx, dir)
 	if err != nil {
+		fs.Debugf(f, "posixmeta: cannot list %q for staging objects: %v", dir, err)
 		return
 	}
-	if time.Since(obj.ModTime(ctx)) < minAge {
-		return
-	}
-	if dryRun {
-		report.Temps++
-		return
-	}
-	if err := obj.Remove(ctx); err == nil {
-		report.Temps++
+	prefix := f.opt.SidecarPrefix
+	for _, entry := range entries {
+		base := path.Base(strings.TrimSuffix(entry.Remote(), "/"))
+		if !isMapStagingName(base, prefix) {
+			continue
+		}
+		if time.Since(entry.ModTime(ctx)) < minAge {
+			continue
+		}
+		if dryRun {
+			report.Temps++
+			continue
+		}
+		if err := removeObjectRaw(ctx, f.base, entry.Remote()); err == nil {
+			report.Temps++
+		}
 	}
 }
 

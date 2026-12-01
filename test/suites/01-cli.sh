@@ -89,6 +89,50 @@ test_cli_btime_and_symlink_roundtrip() {
 	pm_assert_eq "/target/one" "$(pm_meta_of pm: x.txt symlink)" "resolved symlink"
 }
 
+# A zero-value btime (the epoch, what backends without btime support report) is
+# never persisted and never reported, even next to a real override.
+test_cli_zero_btime_is_not_stored() {
+	_cli_setup
+	_cli_make_file x.txt
+
+	pm backend setmeta pm: x.txt -o btime=1970-01-01T00:00:00Z >/dev/null
+	pm_assert_no_file "$(pm_sidecar_path x.txt)"
+
+	pm backend setmeta pm: x.txt -o mode=0700 -o btime=1970-01-01T00:00:00Z >/dev/null
+	pm_assert_file "$(pm_sidecar_path x.txt)"
+	pm_assert_json "$(pm_sidecar_json x.txt)" 'has("btime")' "false" "zero btime omitted"
+	pm_assert_json "$(pm_sidecar_json x.txt)" '.mode' "0700" "mode still stored"
+}
+
+# store_btime=false suppresses btime writes without affecting other attributes.
+test_cli_store_btime_disabled() {
+	PM_CFG_OPTS[store_btime]=false
+	_cli_setup
+	_cli_make_file x.txt
+
+	pm backend setmeta pm: x.txt -o btime=2026-11-22T08:00:00Z >/dev/null
+	pm_assert_no_file "$(pm_sidecar_path x.txt)"
+
+	pm backend setmeta pm: x.txt -o mode=0700 -o btime=2026-11-22T08:00:00Z >/dev/null
+	pm_assert_json "$(pm_sidecar_json x.txt)" 'has("btime")' "false" "btime not stored"
+	pm_assert_json "$(pm_sidecar_json x.txt)" '.mode' "0700" "mode still stored"
+}
+
+# The same policy applies to the aggregate directory map.
+test_cli_dir_layout_btime_policy() {
+	PM_CFG_OPTS[sidecar_layout]=dir
+	_cli_setup
+	_cli_make_file x.txt
+
+	pm backend setmeta pm: x.txt \
+		-o mode=0700 -o btime=1970-01-01T00:00:00Z >/dev/null
+	pm_assert_json "$(cat "$(pm_dir_map_path '')")" '.entries["x.txt"] | has("btime")' "false" "zero btime omitted from map"
+	pm_assert_json "$(cat "$(pm_dir_map_path '')")" '.entries["x.txt"].mode' "0700" "mode kept in map"
+
+	pm backend setmeta pm: x.txt -o btime=2026-11-22T08:00:00Z >/dev/null
+	pm_assert_json "$(cat "$(pm_dir_map_path '')")" '.entries["x.txt"] | has("btime")' "true" "non-zero btime stored by default"
+}
+
 test_cli_atime_ctime_do_not_write_sidecar() {
 	_cli_setup
 	_cli_make_file x.txt
@@ -543,5 +587,50 @@ test_cli_dir_layout_inherit_parent_mode() {
 	_cli_make_file proj/new.txt
 	pm_assert_json "$(cat "$(pm_dir_map_path proj)")" '.entries | has("new.txt")' "false" "new entry stays sparse"
 	pm_assert_eq "0600" "$(pm_meta_of pm:proj new.txt mode)" "new entry uses the new parent mode"
+}
+
+
+# Concurrent map writes must not corrupt or lose a directory map. Every map write
+# may declare the root map, so a fixed staging object made the declaration race
+# the uploads (kvm1: `rename .posixmeta.tmp: no such file`, torn root map).
+test_cli_dir_layout_concurrent_copy() {
+	local delay iter i j err
+	for delay in 0 500ms; do
+		PM_CFG_OPTS[sidecar_layout]=dir
+		PM_CFG_OPTS[writeback_delay]=$delay
+		PM_CFG_OPTS[writeback_workers]=8
+		_cli_setup
+
+		# Eight populated directories with non-default modes, so `copy -M`
+		# writes one map entry per file through eight concurrent writers.
+		rm -rf "$PM_IN"
+		mkdir -p "$PM_IN"
+		for i in 1 2 3 4 5 6 7 8; do
+			mkdir -p "$PM_IN/d$i"
+			for j in 1 2 3 4; do
+				printf 'payload %s %s\n' "$i" "$j" >"$PM_IN/d$i/f$j.txt"
+			done
+			chmod 0700 "$PM_IN/d$i"/*.txt
+		done
+
+		for iter in 1 2 3 4 5; do
+			rm -rf "$PM_SRC"
+			mkdir -p "$PM_SRC"
+			if ! err=$(pm copy -M --transfers 8 "$PM_IN/" pm: 2>&1); then
+				pm_fail "concurrent copy failed (delay=$delay iter=$iter): $err"
+			fi
+			pm_assert_not_contains "$err" "no such file" "no staging race (delay=$delay iter=$iter)"
+			pm_assert_not_contains "$err" "metadata not applied" "no dropped metadata write (delay=$delay iter=$iter)"
+
+			pm_assert_json "$(cat "$(pm_dir_map_path '')")" '.v' "2" "root map intact (delay=$delay iter=$iter)"
+			for i in 1 2 3 4 5 6 7 8; do
+				pm_assert_json "$(cat "$(pm_dir_map_path "d$i")")" '.entries | length' "4" \
+					"map of d$i keeps every entry (delay=$delay iter=$iter)"
+			done
+			pm_assert_eq "0700" "$(pm_meta_of pm:d1 f1.txt mode)" "metadata applied (delay=$delay iter=$iter)"
+			pm_assert_eq "" "$(find "$PM_SRC" -name '.posixmeta.tmp*' -print -quit)" \
+				"no staging objects left behind (delay=$delay iter=$iter)"
+		done
+	done
 }
 

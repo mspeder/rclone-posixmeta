@@ -92,6 +92,7 @@ Forwarded to the wrapped backend, with sidecar bookkeeping around them:
 | `pending_max_entries` | `65536` | Max debounced updates held in memory; beyond this, updates are written synchronously (`0` = unlimited). |
 | `prefetch_workers` | `8` | Concurrent sidecar prefetches per directory listing (`0` disables prefetching; "absent" is still cached for free). |
 | `overwrite_metadata` | `preserve` | `preserve` keeps the previous object's metadata across overwrites; `reset` drops it unless the upload carries POSIX metadata. |
+| `store_btime` | `true` | `true` stores a real `btime` in the sidecar/map. A zero birth time (the Unix epoch) is never stored; `false` never writes `btime` at all (existing values are still reported until the entry is rewritten). |
 | `sidecar_layout` | `sparse` | `sparse` writes `<dir>/.posixmeta.<entry>` per overridden entry; `dir` writes one aggregate `<dir>/.posixmeta` map per directory. Recorded in the remote's root map; the two are never converted automatically. |
 | `on_corrupt` | `error` | `dir` layout only: `error` fails reads/mutations of a corrupt map, `warn` logs it and serves defaults while still refusing to overwrite it. |
 | `map_max_entries` | `100000` | `dir` layout only: entries accepted in one directory map; a larger map is treated as corrupt (`0` = unlimited). |
@@ -212,6 +213,17 @@ the affected paths log and/or count errors.
     metadata behind. *Workaround:* prefer `sidecar_layout = dir` for trees that
     are routinely `chmod`/`chown`ed, and remember that retargeting a populated
     tree is explicit (`chmod -R`/`chown -R`).
+19. **Map writes are not tracked in `f.inflight`.** `quiesceAbs`/`quiesceUnit`/
+    `quiescePrefix` (used by `Remove`/`Rmdir`/`Move`/`DirMove`/`Purge`) wait for
+    writes registered in `f.inflight`, which today covers debounced sidecar
+    writes and the sparse flush path, not the whole-map write of the `dir`
+    layout. A map write that is already inside `mapWrite` can therefore finish
+    after `Rmdir` removed the directory's map object and re-create it. Staging
+    objects are unique per write, so the flush cannot corrupt or truncate an
+    object any more; the residual is a possibly resurrected (empty or stale) map
+    object, which a later `repair --remove-orphans` cleans up. *Workaround:* use
+    `writeback_delay = 0` (synchronous map writes) in scripts that create and
+    immediately remove directories, or accept the extra object.
 
 
 ## 4. Operating a long-lived mount
@@ -227,6 +239,7 @@ default_file_mode = 0644
 default_dir_mode = 0755
 inherit_parent_owner = true
 inherit_parent_mode = true
+store_btime = true
 sidecar_prefix = .posixmeta
 proxy_links = true
 hide_sidecars = true
@@ -286,9 +299,18 @@ Mount with `--metadata-push --vfs-links --vfs-cache-mode writes` (or `full`).
 * **Coalesced, ordered writeback.** The map is the writeback unit: updates are
   merged in memory, the debounce engine keys its queue/in-flight set by the map
   directory, and each flush serialises one whole snapshot through a
-  `<prefix>.tmp` staging object plus a server-side `Move`. One in-flight write
-  per map and generation checks mean an older snapshot can never land after a
-  newer one, and an unchanged map uploads nothing.
+  `<prefix>.tmp.<instance>-<seq>` staging object plus a server-side `Move`. One
+  in-flight write per map and generation checks mean an older snapshot can never
+  land after a newer one, and an unchanged map uploads nothing. The staging name
+  is unique per write (random per-`Fs` instance id plus a sequence) so writers in
+  other processes cannot collide on it — with a fixed name, two concurrent
+  writers produced `rename … .tmp: no such file` and a torn root map.
+* **The layout declaration is a normal map write.** The root map is declared
+  once per process by forcing one write of the root map's own state, under its
+  `wmu`, so concurrent declarations collapse into one upload and can never
+  overwrite root attributes applied concurrently. A load that finishes after the
+  state changed (an update applied or flushed in the meantime) is discarded in
+  favour of the in-memory state instead of dropping that update.
 * **Fail closed on corruption.** Unparsable JSON, a CRC mismatch, an unknown
   schema, or a map beyond `map_max_entries`/`map_max_bytes` makes the whole
   directory's metadata unusable: reads error, mutations are refused, and the

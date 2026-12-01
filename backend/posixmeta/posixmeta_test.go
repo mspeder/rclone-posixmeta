@@ -50,6 +50,7 @@ func testConfig(rawDir string, extra map[string]string) configmap.Simple {
 		"default_uid":          "1000",
 		"default_gid":          "1000",
 		"inherit_parent_owner": "true",
+		"store_btime":          "true",
 		"sidecar_prefix":       ".posixmeta",
 		"hide_sidecars":        "true",
 		"cache_ttl":            "0",
@@ -344,6 +345,136 @@ func TestBuildSparseSidecar(t *testing.T) {
 			sc := f.buildSparseSidecar(ctx, tc.remote, tc.isDir, tc.desired)
 			tc.check(t, sc)
 		})
+	}
+}
+
+// A zero-value btime (the epoch) carries no information: it is never stored,
+// even when another attribute keeps the sidecar alive.
+func TestBuildSparseSidecarNeverStoresZeroBTime(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, nil)
+
+	epoch := time.Unix(0, 0).UTC()
+	for _, bt := range []time.Time{
+		{},
+		epoch,
+		epoch.In(time.FixedZone("CET", 3600)),
+	} {
+		sc := f.buildSparseSidecar(ctx, "a.txt", false, resolvedMeta{btime: bt, hasBTime: true})
+		if sc != nil {
+			t.Fatalf("btime %v: expected no sidecar, got %+v", bt, sc)
+		}
+	}
+
+	sc := f.buildSparseSidecar(ctx, "a.txt", false, resolvedMeta{
+		mode: 0o700, hasMode: true,
+		btime: epoch, hasBTime: true,
+	})
+	if sc == nil || sc.Mode != "0700" || sc.BTime != "" {
+		t.Fatalf("expected a mode-only sidecar, got %+v", sc)
+	}
+}
+
+// store_btime=false drops btime from every write path but keeps the other
+// attributes (and the resulting sidecar) intact.
+func TestBuildSparseSidecarStoreBTimeDisabled(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"store_btime": "false"})
+
+	btime := time.Date(2026, 11, 22, 8, 0, 0, 0, time.UTC)
+	sc := f.buildSparseSidecar(ctx, "a.txt", false, resolvedMeta{btime: btime, hasBTime: true})
+	if sc != nil {
+		t.Fatalf("expected no sidecar, got %+v", sc)
+	}
+
+	sc = f.buildSparseSidecar(ctx, "a.txt", false, resolvedMeta{
+		mode: 0o700, hasMode: true,
+		btime: btime, hasBTime: true,
+	})
+	if sc == nil || sc.Mode != "0700" || sc.BTime != "" {
+		t.Fatalf("expected a mode-only sidecar, got %+v", sc)
+	}
+}
+
+func TestSetMetadataNeverStoresZeroBTime(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, nil)
+
+	writeFile(t, filepath.Join(rawDir, "x.txt"), "x")
+	setmetaForTest(t, f, "x.txt", "mode", "0700", "btime", "1970-01-01T00:00:00Z")
+
+	if sc := readSidecar(t, rawDir, "x.txt"); sc.Mode != "0700" || sc.BTime != "" {
+		t.Fatalf("sidecar = %+v, want mode 0700 and no btime", sc)
+	}
+	res, err := f.resolve(ctx, "x.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(x.txt): %v", err)
+	}
+	if res.hasBTime {
+		t.Fatalf("resolved btime = %v, want none", res.btime)
+	}
+
+	// A legacy sidecar that still records the epoch is treated as absent and is
+	// rewritten without it by the next metadata update.
+	writeFile(t, filepath.Join(rawDir, "legacy.txt"), "x")
+	writeSidecar(t, rawDir, "legacy.txt", &sidecarData{
+		Version: sidecarSchemaVersion,
+		BTime:   "1970-01-01T00:00:00Z",
+	})
+	res, err = f.resolve(ctx, "legacy.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(legacy.txt): %v", err)
+	}
+	if res.hasBTime {
+		t.Fatalf("legacy btime = %v, want it ignored", res.btime)
+	}
+	setmetaForTest(t, f, "legacy.txt", "mode", "0700")
+	if sc := readSidecar(t, rawDir, "legacy.txt"); sc.BTime != "" {
+		t.Fatalf("legacy sidecar btime = %q, want it dropped", sc.BTime)
+	}
+}
+
+// store_btime is a write policy: existing sidecar values are still reported
+// until an update rewrites the entry without them.
+func TestSetMetadataStoreBTimeDisabled(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"store_btime": "false"})
+
+	writeFile(t, filepath.Join(rawDir, "a.txt"), "x")
+	setmetaForTest(t, f, "a.txt", "btime", "2026-11-22T08:00:00Z")
+	assertNoSidecar(t, rawDir, "a.txt")
+
+	setmetaForTest(t, f, "a.txt", "mode", "0700", "btime", "2026-11-22T08:00:00Z")
+	if sc := readSidecar(t, rawDir, "a.txt"); sc.Mode != "0700" || sc.BTime != "" {
+		t.Fatalf("sidecar = %+v, want mode 0700 and no btime", sc)
+	}
+	res, err := f.resolve(ctx, "a.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(a.txt): %v", err)
+	}
+	if res.hasBTime {
+		t.Fatalf("resolved btime = %v, want none", res.btime)
+	}
+
+	writeFile(t, filepath.Join(rawDir, "b.txt"), "x")
+	writeSidecar(t, rawDir, "b.txt", &sidecarData{
+		Version: sidecarSchemaVersion,
+		BTime:   "2026-11-22T08:00:00Z",
+	})
+	res, err = f.resolve(ctx, "b.txt", false)
+	if err != nil {
+		t.Fatalf("resolve(b.txt): %v", err)
+	}
+	if !res.hasBTime {
+		t.Fatal("an existing sidecar btime must still be reported")
+	}
+	setmetaForTest(t, f, "b.txt", "mode", "0700")
+	if sc := readSidecar(t, rawDir, "b.txt"); sc.BTime != "" {
+		t.Fatalf("b.txt sidecar btime = %q, want it dropped", sc.BTime)
 	}
 }
 

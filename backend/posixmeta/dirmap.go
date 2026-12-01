@@ -26,6 +26,8 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,7 +53,11 @@ const (
 	// sparse sidecar format, v2 this directory map.
 	mapSchemaVersion = 2
 	mapSelfKey       = "."
-	mapTempSuffix    = ".tmp"
+	// mapTempPrefix marks the staging objects map writes publish through, so a
+	// failed upload never truncates a directory's metadata. Each write uses
+	// `<prefix>.tmp.<instance>-<seq>`, unique per write, so concurrent writers can
+	// never collide on a staging object.
+	mapTempPrefix = ".tmp"
 
 	defaultMapMaxEntries = 100000
 	defaultMapMaxBytes   = 8 << 20
@@ -144,12 +150,22 @@ type mapState struct {
 
 // mapLoad deduplicates concurrent loads of the same directory map.
 type mapLoad struct {
-	done chan struct{}
-	st   *mapState
-	err  error
+	done    chan struct{}
+	st      *mapState
+	err     error
+	gen     uint64 // state generation when the load started
+	written uint64 // state written generation when the load started
 }
 
 func (st *mapState) dirty() bool { return st.gen != st.written }
+
+// mapStateError returns the state's corruption error under the lock (the field
+// is refreshed in place by concurrent loads).
+func (f *Fs) mapStateError(st *mapState) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return st.corrupt
+}
 
 func (st *mapState) size() int64 {
 	return cacheEntryOverhead + int64(len(st.dir)) + st.bytes
@@ -294,24 +310,52 @@ func removeObjectRaw(ctx context.Context, fsys fs.Fs, remote string) error {
 // putMapObject publishes a map document through a staging object and a
 // server-side move when available, so a failed upload never truncates the
 // directory's metadata.
+//
+// The staging name is unique per write: the root map is declared by writes of
+// other maps too (see ensureRootMap), and a client can share the remote with
+// another process, so a fixed staging name would let two writers race on the
+// same object (lost update, torn document, or a rename of an object the other
+// writer already moved).
 func (f *Fs) putMapObject(ctx context.Context, mapPath string, payload []byte) error {
 	doMove := f.base.Features().Move
 	if doMove == nil {
 		return putObjectRaw(ctx, f.base, mapPath, payload)
 	}
-	tmpPath := mapPath + mapTempSuffix
+	tmpPath := fmt.Sprintf("%s%s.%s-%d", mapPath, mapTempPrefix, f.stageID, f.stageSeq.Add(1))
 	if err := putObjectRaw(ctx, f.base, tmpPath, payload); err != nil {
 		return err
 	}
+	cleanup := func() { _ = removeObjectRaw(ctx, f.base, tmpPath) }
 	tmpObj, err := f.base.NewObject(ctx, tmpPath)
 	if err != nil {
+		cleanup()
 		return err
 	}
 	if _, err := doMove(ctx, tmpObj, mapPath); err != nil {
-		_ = tmpObj.Remove(ctx)
+		cleanup()
 		return fmt.Errorf("publish %q: %w", mapPath, err)
 	}
 	return nil
+}
+
+// uniqueStageID returns a short random identifier for this Fs instance, used in
+// the staging object name so writers in other processes (or on other hosts
+// sharing the remote) can never pick the same one.
+func uniqueStageID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// isMapStagingName reports whether base is a map staging object
+// (`<prefix>.tmp` or `<prefix>.tmp.<id>`) rather than an entry's sidecar. A real
+// entry named `tmp...` produces `<prefix>.tmp...` and is still a per-entry
+// sidecar, so the match is on the exact name or a dotted suffix.
+func isMapStagingName(base, prefix string) bool {
+	name := strings.TrimPrefix(base, prefix)
+	return name == mapTempPrefix || strings.HasPrefix(name, mapTempPrefix+".")
 }
 
 // mapCacheInsertLocked stores a freshly loaded state.
@@ -514,6 +558,10 @@ func (f *Fs) mapStateFor(ctx context.Context, dir string) (*mapState, error) {
 		}
 		f.cacheStat.misses++
 		ml := &mapLoad{done: make(chan struct{})}
+		if cur, ok := f.maps[dir]; ok {
+			ml.gen = cur.gen
+			ml.written = cur.written
+		}
 		f.mapLoads[dir] = ml
 		f.mu.Unlock()
 
@@ -525,11 +573,18 @@ func (f *Fs) mapStateFor(ctx context.Context, dir string) (*mapState, error) {
 		if fresh != nil {
 			if cur, ok := f.maps[dir]; ok {
 				// Refresh in place: another goroutine may still hold the pointer.
-				cur.entries = fresh.entries
-				cur.bytes = fresh.bytes
-				cur.modTime = fresh.modTime
-				cur.corrupt = fresh.corrupt
-				f.mapTouchLocked(cur)
+				// Only if the state did not change while the load was in flight:
+				// an update applied or flushed in the meantime makes the loaded
+				// copy older than what this process already knows, and adopting it
+				// would drop that update (and later write the older map back).
+				// The state stays expired, so the next access refreshes it.
+				if cur.gen == ml.gen && cur.written == ml.written {
+					cur.entries = fresh.entries
+					cur.bytes = fresh.bytes
+					cur.modTime = fresh.modTime
+					cur.corrupt = fresh.corrupt
+					f.mapTouchLocked(cur)
+				}
 				st = cur
 			} else {
 				f.mapCacheInsertLocked(fresh)
@@ -587,8 +642,10 @@ func (f *Fs) mapApply(ctx context.Context, absRemote string, sc *sidecarData, mo
 		if err != nil {
 			return false, err
 		}
-		if st.corrupt != nil {
-			return false, st.corrupt
+		if err := f.mapStateError(st); err != nil {
+			// Fail closed: a corrupt map is never mutated and later overwritten
+			// (also with on_corrupt=warn, which only relaxes reads).
+			return false, err
 		}
 		f.mu.Lock()
 		if f.maps[dir] != st {
@@ -621,17 +678,32 @@ func (f *Fs) mapApply(ctx context.Context, absRemote string, sc *sidecarData, mo
 // mapWrite persists the whole map of dir as one snapshot. Writes of a map are
 // serialised by mapState.wmu, so an older snapshot can never land last.
 func (f *Fs) mapWrite(ctx context.Context, dir string) error {
+	return f.mapWriteForce(ctx, dir, false)
+}
+
+// mapWriteForce is mapWrite with the option to force one upload of a map that is
+// otherwise clean. ensureRootMap uses it to declare the layout: forcing inside
+// the wmu-guarded section collapses concurrent declarations into a single upload
+// instead of racing several empty documents against the root's own entries.
+func (f *Fs) mapWriteForce(ctx context.Context, dir string, force bool) error {
 	for attempt := 0; ; attempt++ {
 		st, err := f.mapStateFor(ctx, dir)
 		if err != nil {
 			return err
 		}
-		if st.corrupt != nil {
-			return st.corrupt
+		if err := f.mapStateError(st); err != nil {
+			return err
 		}
 		st.wmu.Lock()
 		f.mu.Lock()
 		attached := f.maps[dir] == st
+		if attached && force && st.gen == st.written && st.modTime.IsZero() {
+			// The map does not exist on the remote yet: force exactly one
+			// upload. A concurrent writer either bumps gen first (then the map
+			// exists) or finds it written and skips, so the declaration never
+			// replaces a newer snapshot.
+			st.gen++
+		}
 		clean := st.gen == st.written
 		var entries map[string]*sidecarData
 		var gen uint64
@@ -702,10 +774,15 @@ func (f *Fs) writeMapSnapshot(ctx context.Context, dir string, st *mapState, ent
 	return nil
 }
 
-// ensureRootMap writes an empty root map once per process when it is missing, so
-// the layout is declared at the remote root.
+// ensureRootMap declares the layout by writing an (empty) root map when it is
+// missing. It goes through mapWrite so the declaration shares the root map's
+// write mutex and publishes the live snapshot: concurrent declarations collapse
+// into one upload, and a declaration can never overwrite root attributes another
+// goroutine wrote at the same time.
 func (f *Fs) ensureRootMap(ctx context.Context, dir string) error {
 	if dir == "" {
+		// The root's own write already holds the root map's wmu and carries the
+		// declaration in its snapshot (dir == "" is always written, even empty).
 		return nil
 	}
 	f.mu.Lock()
@@ -714,19 +791,19 @@ func (f *Fs) ensureRootMap(ctx context.Context, dir string) error {
 	if done {
 		return nil
 	}
-	rootPath := f.mapPathOf("")
-	raw, _, err := readObjectRaw(ctx, f.base, rootPath, mapDetectReadSize)
-	if err != nil && !errors.Is(err, errObjectTooLarge) {
+	st, err := f.mapStateFor(ctx, "")
+	if err != nil {
 		return err
 	}
-	if raw == nil {
-		payload, err := encodeMap(nil)
-		if err != nil {
-			return err
-		}
-		if err := f.putMapObject(ctx, rootPath, payload); err != nil {
-			return err
-		}
+	if cerr := f.mapStateError(st); cerr != nil {
+		// The root map exists but is unusable: it cannot be declared and must not
+		// fail the write of an unrelated directory. Reads and mutations of the
+		// root itself still fail closed.
+		fs.Debugf(f, "posixmeta: cannot declare the layout, the root map is unusable: %v", cerr)
+		return nil
+	}
+	if err := f.mapWriteForce(ctx, "", true); err != nil {
+		return err
 	}
 	f.mu.Lock()
 	f.rootMapEnsured = true
@@ -843,7 +920,7 @@ func (f *Fs) checkSparseEvidence(entries fs.DirEntries) error {
 	prefix := f.opt.SidecarPrefix
 	for _, entry := range entries {
 		base := path.Base(strings.TrimSuffix(entry.Remote(), "/"))
-		if base == prefix || base == prefix+mapTempSuffix || strings.HasPrefix(base, prefix+".corrupt.") {
+		if base == prefix || isMapStagingName(base, prefix) || strings.HasPrefix(base, prefix+".corrupt.") {
 			continue
 		}
 		if strings.HasPrefix(base, prefix+".") {
@@ -1232,7 +1309,7 @@ func (f *Fs) rmdirMap(ctx context.Context, dir string) error {
 		removed := false
 		for _, entry := range entries {
 			base := path.Base(strings.TrimSuffix(entry.Remote(), "/"))
-			if base == f.opt.SidecarPrefix || base == f.opt.SidecarPrefix+mapTempSuffix {
+			if base == f.opt.SidecarPrefix || isMapStagingName(base, f.opt.SidecarPrefix) {
 				if rerr := removeObjectRaw(ctx, f.base, f.absRemote(entry.Remote())); rerr == nil {
 					removed = true
 				}

@@ -156,6 +156,7 @@ default_uid = -1
 default_gid = -1
 inherit_parent_owner = true
 inherit_parent_mode = true
+store_btime = true
 sidecar_prefix = .posixmeta
 hide_sidecars = true
 cache_ttl = 5m
@@ -178,6 +179,7 @@ Why these values:
 | `default_uid` / `default_gid` = `-1` | Fall back to the uid/gid of the `rclone mount` process (you). |
 | `inherit_parent_owner` | An entry **without recorded credentials** (e.g. written by `rclone copy`) adopts the nearest ancestor directory's owner, so one `chown` on a directory covers the entries created below it without per-file sidecars. Entries created through the mount store the creating process's uid/gid instead (see below). A `chown` of a **populated** directory freezes its existing direct children at their previous owner, so the new owner only applies to later entries — retarget an existing tree with an explicit `chown -R`. |
 | `inherit_parent_mode` | An entry **without its own mode** takes it from the nearest ancestor directory that records one: directories verbatim (setuid/setgid/sticky included), files masked to `0666` (`0755` → `0644`). A `chmod 0750` on a directory therefore covers the `rclone copy`-written subtree created afterwards, and matching entries stay sparse. Inheritance is a snapshot: a `chmod` of a populated directory freezes its existing direct children at their previous mode, like a local filesystem, so retarget an existing tree with `chmod -R`. `default_file_mode` is unused in this mode; the chain bottoms out at `default_dir_mode` (`0755` → `0644` for a top-level file). `docs/adr/0012-inherit-parent-mode.md`. |
+| `store_btime` | `true` (default) persists a real `btime` in the sidecar/map. A zero birth time — the Unix epoch, which rclone reports for filesystems without btime support — is never stored. Set `false` to never write `btime` (handy when nothing consumes it); other attributes are unaffected and an already-stored value is still reported until the entry's next metadata write drops it. `docs/adr/0013-btime-storage-policy.md`. |
 | `sidecar_prefix` | Sidecars are named `<dir>/.posixmeta.<entry>` next to their entry. The remote's own root has no name, so its attributes live in the bare `.posixmeta` **inside** it (mounting `pcloud_posix:` with `remote = pcloud_crypt:` → `<encrypted-folder>/.posixmeta`), while a subpath root keeps `<parent>/.posixmeta.<root>` (`pcloud_posix:dir`). Rename old `<entry>.posixmeta` files manually; they are not migrated (`docs/adr/0009-sidecar-prefix-naming.md`). |
 | `hide_sidecars` | `List`/`NewObject` conceal `.posixmeta` and `.posixmeta.*`, `Put` refuses to write one. |
 | `cache_ttl` | How long a resolved sidecar may be reused in memory. Shorter = fresher, more pCloud reads. |

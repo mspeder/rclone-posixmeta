@@ -10,6 +10,11 @@ never converted automatically: opening a remote with the wrong one fails with an
 explicit error. See
 [`docs/adr/0010-per-directory-aggregate-sidecars.md`](docs/adr/0010-per-directory-aggregate-sidecars.md).
 
+`btime` is stored only when it is meaningful: a zero birth time (Go's zero value
+or the Unix epoch, which rclone reports for filesystems without btime support)
+is never persisted and never reported, and `store_btime = false` disables btime
+writes entirely while keeping every other attribute.
+
 Typical encrypted-cloud topology:
 
 ```text
@@ -116,6 +121,8 @@ of fixes and the accepted residual limitations.
   [`docs/adr/0010-per-directory-aggregate-sidecars.md`](docs/adr/0010-per-directory-aggregate-sidecars.md)
 * Bounded sidecar cache design decision:
   [`docs/adr/0003-bounded-sidecar-cache.md`](docs/adr/0003-bounded-sidecar-cache.md)
+* btime storage policy (`store_btime`, zero-value btime is never stored):
+  [`docs/adr/0013-btime-storage-policy.md`](docs/adr/0013-btime-storage-policy.md)
 * Durability, writeback ordering and scale — what is fixed and what is residual:
   [`docs/durability-and-scale.md`](docs/durability-and-scale.md)
 * Durable writeback design decision:

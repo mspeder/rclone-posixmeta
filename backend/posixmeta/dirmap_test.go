@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -607,15 +608,20 @@ func TestDirLayoutRepairDropsOrphansAndTemp(t *testing.T) {
 	putFileForTest(t, f, "a.txt", "a")
 	setmetaForTest(t, f, "a.txt", "mode", "0700")
 
-	// An orphan entry and a stale staging object.
+	// Orphan entries and stale staging objects of an interrupted write.
 	if _, err := f.mapApply(ctx, "gone.txt", &sidecarData{Version: sidecarSchemaVersion, Mode: "0644"}, time.Now()); err != nil {
 		t.Fatalf("mapApply: %v", err)
 	}
 	if err := f.mapWrite(ctx, ""); err != nil {
 		t.Fatalf("mapWrite: %v", err)
 	}
-	tmpPath := filepath.Join(rawDir, defaultSidecarPrefix+mapTempSuffix)
-	writeFile(t, tmpPath, `{"v":2,"entries":{}}`)
+	tmpPaths := []string{
+		filepath.Join(rawDir, defaultSidecarPrefix+mapTempPrefix+".4242-1"),
+		filepath.Join(rawDir, defaultSidecarPrefix+mapTempPrefix+".4242-2"),
+	}
+	for _, tmpPath := range tmpPaths {
+		writeFile(t, tmpPath, `{"v":2,"entries":{}}`)
+	}
 
 	if _, err := f.Command(ctx, "repair", nil, map[string]string{
 		"dry_run":        "false",
@@ -626,8 +632,10 @@ func TestDirLayoutRepairDropsOrphansAndTemp(t *testing.T) {
 		t.Fatalf("repair: %v", err)
 	}
 	requireKeys(t, readMapDoc(t, rawDir, ""), "a.txt")
-	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
-		t.Fatalf("staging object still present: %v", err)
+	for _, tmpPath := range tmpPaths {
+		if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+			t.Fatalf("staging object %q still present: %v", tmpPath, err)
+		}
 	}
 }
 
@@ -753,5 +761,308 @@ func TestDirLayoutMapSizeCapFailsClosed(t *testing.T) {
 		if meta := metadataForTest(t, f, name); meta["mode"] != "0700" {
 			t.Fatalf("%s metadata = %v", name, meta)
 		}
+	}
+}
+
+// The directory map layout applies the same btime policy: the epoch is never
+// stored, and store_btime=false drops a non-zero btime from every write.
+func TestDirLayoutBTimeStoragePolicy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("epoch is not stored", func(t *testing.T) {
+		f, rawDir := dirLayoutFs(t, nil)
+		putFileForTest(t, f, "a.txt", "x")
+		setmetaForTest(t, f, "a.txt", "mode", "0700", "btime", "1970-01-01T00:00:00Z")
+
+		doc := readMapDoc(t, rawDir, "")
+		entry, ok := doc.Entries["a.txt"]
+		if !ok || entry.Mode != "0700" || entry.BTime != "" {
+			t.Fatalf("map entry = %+v (present=%v), want mode 0700 and no btime", entry, ok)
+		}
+		res, err := f.resolve(ctx, "a.txt", false)
+		if err != nil {
+			t.Fatalf("resolve(a.txt): %v", err)
+		}
+		if res.hasBTime {
+			t.Fatalf("resolved btime = %v, want none", res.btime)
+		}
+	})
+
+	t.Run("store_btime=false", func(t *testing.T) {
+		f, rawDir := dirLayoutFs(t, map[string]string{"store_btime": "false"})
+		putFileForTest(t, f, "a.txt", "x")
+		setmetaForTest(t, f, "a.txt", "btime", "2026-11-22T08:00:00Z")
+		setmetaForTest(t, f, "a.txt", "mode", "0700", "btime", "2026-11-22T08:00:00Z")
+
+		doc := readMapDoc(t, rawDir, "")
+		entry, ok := doc.Entries["a.txt"]
+		if !ok || entry.Mode != "0700" || entry.BTime != "" {
+			t.Fatalf("map entry = %+v (present=%v), want mode 0700 and no btime", entry, ok)
+		}
+		res, err := f.resolve(ctx, "a.txt", false)
+		if err != nil {
+			t.Fatalf("resolve(a.txt): %v", err)
+		}
+		if res.hasBTime {
+			t.Fatalf("resolved btime = %v, want none", res.btime)
+		}
+	})
+}
+
+// Concurrent writers of the same map must not lose updates.
+func TestDirLayoutConcurrentMapWritesNoLostUpdate(t *testing.T) {
+	const (
+		workers = 8
+		perGoro = 8
+	)
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, map[string]string{"writeback_workers": "8"})
+
+	want := make([]string, 0, workers*perGoro)
+	for i := 0; i < workers*perGoro; i++ {
+		want = append(want, fmt.Sprintf("f%02d.txt", i))
+	}
+	sort.Strings(want)
+
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		errCh []error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for j := 0; j < perGoro; j++ {
+				name := fmt.Sprintf("f%02d.txt", w*perGoro+j)
+				sc := &sidecarData{Version: sidecarSchemaVersion, Mode: "0700"}
+				if _, err := f.mapApply(ctx, name, sc, time.Now()); err != nil {
+					mu.Lock()
+					errCh = append(errCh, fmt.Errorf("mapApply(%q): %w", name, err))
+					mu.Unlock()
+					return
+				}
+				if err := f.mapWrite(ctx, ""); err != nil {
+					mu.Lock()
+					errCh = append(errCh, fmt.Errorf("mapWrite after %q: %w", name, err))
+					mu.Unlock()
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	for _, err := range errCh {
+		t.Fatalf("concurrent map write: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(rawDir, defaultSidecarPrefix))
+	if err != nil {
+		t.Fatalf("read root map: %v", err)
+	}
+	entries, err := decodeMap(raw)
+	if err != nil {
+		t.Fatalf("root map is not a valid map after concurrent writes: %v", err)
+	}
+	got := make([]string, 0, len(entries))
+	for key := range entries {
+		got = append(got, key)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("root map holds %d entries (%v), want %d", len(got), got, len(want))
+	}
+	if leftovers := mapStagingLeftovers(t, rawDir, ""); len(leftovers) != 0 {
+		t.Fatalf("staging objects left behind: %v", leftovers)
+	}
+}
+
+// Declaring the layout must be serialised: concurrent writes of other maps (each
+// of which declares the root map) and of the root's own entries must collapse
+// into one valid root map that keeps every entry.
+func TestDirLayoutConcurrentEnsureRootMap(t *testing.T) {
+	const (
+		dirs    = 8
+		rootKey = "r.txt"
+	)
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, map[string]string{"writeback_workers": "8"})
+
+	for i := 0; i < dirs; i++ {
+		if err := f.Mkdir(ctx, fmt.Sprintf("d%d", i)); err != nil {
+			t.Fatalf("Mkdir d%d: %v", i, err)
+		}
+	}
+
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		errCh []error
+	)
+	record := func(err error) {
+		mu.Lock()
+		errCh = append(errCh, err)
+		mu.Unlock()
+	}
+
+	for i := 0; i < dirs; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			dir := fmt.Sprintf("d%d", i)
+			abs := dir + "/f.txt"
+			for j := 0; j < 10; j++ {
+				sc := &sidecarData{Version: sidecarSchemaVersion, Mode: "0700"}
+				if _, err := f.mapApply(ctx, abs, sc, time.Now()); err != nil {
+					record(fmt.Errorf("mapApply(%q): %w", abs, err))
+					return
+				}
+				if err := f.mapWrite(ctx, dir); err != nil {
+					record(fmt.Errorf("mapWrite(%q): %w", dir, err))
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 10; j++ {
+			sc := &sidecarData{Version: sidecarSchemaVersion, Mode: "0750"}
+			if _, err := f.mapApply(ctx, rootKey, sc, time.Now()); err != nil {
+				record(fmt.Errorf("mapApply(%q): %w", rootKey, err))
+				return
+			}
+			if err := f.mapWrite(ctx, ""); err != nil {
+				record(fmt.Errorf("mapWrite(root): %w", err))
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	for _, err := range errCh {
+		t.Fatalf("concurrent root declaration: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(rawDir, defaultSidecarPrefix))
+	if err != nil {
+		t.Fatalf("read root map: %v", err)
+	}
+	entries, err := decodeMap(raw)
+	if err != nil {
+		t.Fatalf("root map is not valid after concurrent declarations: %v", err)
+	}
+	if _, ok := entries[rootKey]; !ok {
+		t.Fatalf("root map lost %q: %v", rootKey, entries)
+	}
+	for i := 0; i < dirs; i++ {
+		doc := readMapDoc(t, rawDir, fmt.Sprintf("d%d", i))
+		if _, ok := doc.Entries["f.txt"]; !ok {
+			t.Fatalf("map of d%d lost its entry: %v", i, doc.Entries)
+		}
+	}
+	if leftovers := mapStagingLeftovers(t, rawDir, ""); len(leftovers) != 0 {
+		t.Fatalf("staging objects left behind: %v", leftovers)
+	}
+}
+
+// Two writers staging the same map must never share the staging object, even
+// when they belong to different Fs instances (a mount plus a CLI, or two hosts).
+func TestDirLayoutStagingObjectIsUnique(t *testing.T) {
+	const writers = 12
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, nil)
+	f2 := newTestFs(t, rawDir, map[string]string{"sidecar_layout": layoutDir})
+	if err := os.MkdirAll(filepath.Join(rawDir, "d"), 0o755); err != nil {
+		t.Fatalf("MkdirAll d: %v", err)
+	}
+	mapPath := f.mapPathOf("d")
+
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		errCh  []error
+		locked = make(chan struct{})
+	)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-locked
+			entries := make(map[string]*sidecarData, i+1)
+			for j := 0; j <= i; j++ {
+				entries[fmt.Sprintf("f%02d.txt", j)] = &sidecarData{Version: sidecarSchemaVersion, Mode: "0700"}
+			}
+			payload, err := encodeMap(entries)
+			if err == nil {
+				writer := f
+				if i%2 == 1 {
+					writer = f2
+				}
+				err = writer.putMapObject(ctx, mapPath, payload)
+			}
+			if err != nil {
+				mu.Lock()
+				errCh = append(errCh, fmt.Errorf("putMapObject #%d: %w", i, err))
+				mu.Unlock()
+			}
+		}(i)
+	}
+	close(locked)
+	wg.Wait()
+	for _, err := range errCh {
+		t.Fatalf("concurrent staging: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(rawDir, "d", defaultSidecarPrefix))
+	if err != nil {
+		t.Fatalf("read map of d: %v", err)
+	}
+	entries, err := decodeMap(raw)
+	if err != nil {
+		t.Fatalf("map of d is not valid after concurrent staging: %v", err)
+	}
+	if _, ok := entries["f00.txt"]; !ok {
+		t.Fatalf("map of d lost f00.txt: %v", entries)
+	}
+	if leftovers := mapStagingLeftovers(t, rawDir, "d"); len(leftovers) != 0 {
+		t.Fatalf("staging objects left behind: %v", leftovers)
+	}
+}
+
+// mapStagingLeftovers lists the staging objects of dir below rawDir.
+func mapStagingLeftovers(t *testing.T, rawDir, dir string) []string {
+	t.Helper()
+	pattern := filepath.Join(rawDir, dir, defaultSidecarPrefix+mapTempPrefix+"*")
+	leftovers, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatalf("glob %q: %v", pattern, err)
+	}
+	return leftovers
+}
+
+// A staging object left behind by an interrupted write is ignored by listings and
+// does not look like sparse-layout evidence.
+func TestDirLayoutStagingLeftoversAreIgnored(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, nil)
+	putFileForTest(t, f, "d/a.txt", "a")
+	setmetaForTest(t, f, "d/a.txt", "mode", "0700")
+	writeFile(t, filepath.Join(rawDir, "d", defaultSidecarPrefix+mapTempPrefix+".4242-7"), `{"v":2,"entries":{}}`)
+
+	entries, err := f.List(ctx, "d")
+	if err != nil {
+		t.Fatalf("List with a stale staging object: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Remote() != "d/a.txt" {
+		t.Fatalf("entries = %v, want only d/a.txt", entries)
+	}
+	if meta := metadataForTest(t, f, "d/a.txt"); meta["mode"] != "0700" {
+		t.Fatalf("metadata of d/a.txt = %v, want mode 0700", meta)
+	}
+	// A real per-entry sidecar is still rejected as the other layout.
+	writeFile(t, filepath.Join(rawDir, "d", defaultSidecarPrefix+".tmpfile"), `{"v":1}`)
+	if _, err := f.List(ctx, "d"); err == nil {
+		t.Fatal("List accepted a per-entry sidecar under sidecar_layout=dir")
 	}
 }
