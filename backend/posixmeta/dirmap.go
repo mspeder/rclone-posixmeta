@@ -1240,39 +1240,46 @@ func (f *Fs) listRMap(ctx context.Context, dir string, callback fs.ListRCallback
 		}
 		present := make(map[string]struct{}, len(entries))
 		states := make(map[string]*mapState)
+		load := func(rdir string) error {
+			if _, ok := states[rdir]; ok {
+				return nil
+			}
+			st, err := f.mapStateFor(ctx, f.absRemote(rdir))
+			if err != nil {
+				return err
+			}
+			states[rdir] = st
+			return nil
+		}
 
-		// A map object in the batch is the analogue of a sparse sidecar: load
-		// it so its symlink entries can be published.
+		// A map object in the batch is the analogue of a sparse sidecar: load it
+		// so its symlink entries can be published. Missing it for a directory
+		// whose only content is a map (a directory holding just proxied links)
+		// hid those links from ListR entirely.
 		for _, entry := range entries {
 			remote := entry.Remote()
 			if f.isSidecar(remote) {
 				if path.Base(remote) == f.opt.SidecarPrefix {
-					if _, err := f.mapStateFor(ctx, f.mapDirOf(f.absRemote(remote))); err != nil {
+					if err := load(parentRemote(remote)); err != nil {
 						return err
 					}
 				}
 				continue
 			}
 			present[remote] = struct{}{}
+			if f.opt.ProxyLinks {
+				if err := load(parentRemote(remote)); err != nil {
+					return err
+				}
+			}
 		}
 
 		var links map[string]sidecarLink
 		if f.opt.ProxyLinks {
 			links = make(map[string]sidecarLink)
-			for _, entry := range entries {
-				remote := entry.Remote()
-				if f.isSidecar(remote) {
-					continue
-				}
-				rdir := parentRemote(remote)
-				st, ok := states[rdir]
-				if !ok {
-					var err error
-					if st, err = f.mapStateFor(ctx, f.absRemote(rdir)); err != nil {
-						return err
-					}
-					states[rdir] = st
-				}
+			// One scan per directory: calling linksFromState per entry was
+			// O(entries x map size) and took the cache lock on every entry.
+			for rdir, st := range states {
 				for target, link := range f.linksFromState(st, rdir, present) {
 					links[target] = link
 				}

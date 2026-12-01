@@ -400,3 +400,38 @@ func TestSetmetaValidatesSymlinkTarget(t *testing.T) {
 		t.Fatalf("clearing the symlink attribute: %v", err)
 	}
 }
+
+// TestProxyLinkListRLinkOnlyDirectory pins that a directory whose only content
+// is a proxied link is still listed by ListR: the link lives in the directory's
+// map, so a batch that contains nothing but that map object must publish it too.
+func TestProxyLinkListRLinkOnlyDirectory(t *testing.T) {
+	ctx := context.Background()
+	f, _ := proxyLinkTestFs(t, map[string]string{"sidecar_layout": layoutDir})
+	if err := f.Mkdir(ctx, "d"); err != nil {
+		t.Fatalf("Mkdir(d): %v", err)
+	}
+	// The link alone: no payload object exists in d.
+	if _, err := f.Command(ctx, "setmeta", []string{"d/only.rclonelink"}, map[string]string{"symlink": "target.txt"}); err != nil {
+		t.Fatalf("setmeta: %v", err)
+	}
+
+	var seen []string
+	if err := f.ListR(ctx, "", func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			seen = append(seen, entry.Remote())
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ListR: %v", err)
+	}
+	want := map[string]bool{"d": true, "d/only.rclonelink": true}
+	for _, remote := range seen {
+		if isTestSidecar(remote) {
+			t.Fatalf("ListR leaked sidecar %q", remote)
+		}
+		delete(want, remote)
+	}
+	if len(want) != 0 {
+		t.Fatalf("ListR missed entries %v (saw %v)", want, seen)
+	}
+}
