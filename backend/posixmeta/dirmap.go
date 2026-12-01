@@ -1143,7 +1143,27 @@ func (f *Fs) detectLayout(ctx context.Context) error {
 		return f.checkSparseEvidence(entries)
 	}
 	if errors.Is(err, errObjectTooLarge) {
-		return nil // a large map is a valid dir map; only its header was unreadable
+		// Only a prefix was read, so the header in it is not evidence: re-read
+		// what the map loader accepts and decide from that. Returning nil here
+		// unconditionally made any oversized object (including a sparse sidecar
+		// of another layout, or a stray file) look like a valid directory map.
+		raw, _, perr := readObjectRaw(ctx, f.base, rootMap, int64(f.opt.MapMaxBytes))
+		if perr != nil {
+			if errors.Is(perr, errObjectTooLarge) {
+				// Too large even for the map loader: the document cannot be
+				// classified from its contents. Reads fail closed on it and
+				// `rclone backend repair` is the documented recovery, so NewFs
+				// must stay usable here instead of refusing to start.
+				fs.Errorf(f, "posixmeta: %q is larger than map_max_bytes (%d); reads will fail until it is repaired", rootMap, int64(f.opt.MapMaxBytes))
+				return nil
+			}
+			return fmt.Errorf("posixmeta: cannot inspect %q: %w", rootMap, perr)
+		}
+		version, headerOK = mapDocVersion(raw)
+		isDirMap = raw != nil && headerOK && version == mapSchemaVersion
+		if isDirMap {
+			return nil
+		}
 	}
 	if isDirMap {
 		return nil

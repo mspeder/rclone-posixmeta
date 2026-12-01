@@ -52,6 +52,7 @@ type repairReport struct {
 	Quarantined []string `json:"quarantined,omitempty"`
 	Repaired    int      `json:"repaired"`
 	WouldRepair int      `json:"would_repair"`
+	Skipped     []string `json:"skipped,omitempty"`
 	Actions     []string `json:"actions,omitempty"`
 	Errors      []string `json:"errors,omitempty"`
 }
@@ -181,7 +182,10 @@ func (f *Fs) repairMap(ctx context.Context, dir string, names map[string]struct{
 	if err != nil && !tooLarge {
 		return err
 	}
-	if raw == nil {
+	// An oversized document still exists: it must be counted and reported, not
+	// mistaken for "this directory has no map" (which is what returning here
+	// did, making the too-large branch below unreachable).
+	if raw == nil && !tooLarge {
 		return nil
 	}
 	report.Maps++
@@ -208,6 +212,20 @@ func (f *Fs) repairMap(ctx context.Context, dir string, names map[string]struct{
 			if !ok {
 				actions = append(actions, "reset (nothing salvageable)")
 			} else {
+				// Salvage is best effort: the document was unparsable, so the
+				// entries it yields must pass the same validation as a decoded
+				// map before they are written back, otherwise repair replaces
+				// one corrupt map with another.
+				if bad := invalidMapKeys(salvaged, isRoot); len(bad) > 0 {
+					for _, key := range bad {
+						delete(salvaged, key)
+					}
+					report.InvalidKeys = appendLimited(report.InvalidKeys, bad...)
+				}
+				if f.opt.MapMaxEntries > 0 && len(salvaged) > f.opt.MapMaxEntries {
+					report.Skipped = appendLimited(report.Skipped, fmt.Sprintf("%s: salvable entries exceed map_max_entries (%d); not modified", mapPath, f.opt.MapMaxEntries))
+					return nil
+				}
 				actions = append(actions, fmt.Sprintf("salvaged %d entries from a corrupt map", len(salvaged)))
 			}
 			if salvaged == nil {
@@ -216,8 +234,10 @@ func (f *Fs) repairMap(ctx context.Context, dir string, names map[string]struct{
 			entries = salvaged
 		case o.salvage:
 			// An oversized map was never loaded, so there is nothing to salvage.
-			entries = map[string]*sidecarData{}
-			actions = append(actions, "reset (map too large to salvage)")
+			// Replacing it with an empty document would silently drop a whole
+			// directory's metadata, so only -o reset does that, explicitly.
+			report.Skipped = appendLimited(report.Skipped, fmt.Sprintf("%s: larger than map_max_bytes; not modified (use -o reset=true to drop it)", mapPath))
+			return nil
 		}
 	} else {
 		if bad := invalidMapKeys(entries, isRoot); len(bad) > 0 {

@@ -1385,3 +1385,104 @@ func TestDirLayoutMoveKeepsMetadataWhenMapWriteFails(t *testing.T) {
 		t.Fatalf("metadata of a/f.txt was lost (a=%v b=%v)", aKeys, bKeys)
 	}
 }
+
+// TestDirLayoutRepairRefusesOversizedMap pins that repair does not replace a
+// map it could not read with an empty one: an oversized map still holds a whole
+// directory's metadata, so dropping it must be requested explicitly with
+// -o reset=true.
+func TestDirLayoutRepairRefusesOversizedMap(t *testing.T) {
+	ctx := context.Background()
+	// A bare SizeSuffix is KiB, so this is a 1 KiB map limit.
+	f, rawDir := dirLayoutFs(t, map[string]string{"map_max_bytes": "1"})
+	putFileForTest(t, f, "a.txt", "a")
+	setmetaForTest(t, f, "a.txt", "mode", "0700")
+
+	// Grow the map past map_max_bytes while keeping it a well-formed document.
+	mapPath := filepath.Join(rawDir, defaultSidecarPrefix)
+	doc, err := os.ReadFile(mapPath)
+	if err != nil {
+		t.Fatalf("read map: %v", err)
+	}
+	grown := append([]byte{}, doc...)
+	for len(grown) < int(f.opt.MapMaxBytes)+1024 {
+		grown = append(grown, ' ')
+	}
+	if err := os.WriteFile(mapPath, grown, 0o644); err != nil {
+		t.Fatalf("grow map: %v", err)
+	}
+
+	report, err := f.Command(ctx, "repair", nil, map[string]string{
+		"dry_run": "false",
+		"confirm": "REPAIR",
+	})
+	if err != nil {
+		t.Fatalf("repair: %v", err)
+	}
+	r, ok := report.(*repairReport)
+	if !ok {
+		t.Fatalf("repair returned %T", report)
+	}
+	if r.Repaired != 0 || len(r.Skipped) == 0 {
+		t.Fatalf("repair report = %+v, want the map to be skipped", r)
+	}
+	after, err := os.ReadFile(mapPath)
+	if err != nil {
+		t.Fatalf("read map after repair: %v", err)
+	}
+	if string(after) != string(grown) {
+		t.Fatal("repair replaced an oversized map instead of skipping it")
+	}
+
+	// An explicit reset is the only way to drop it.
+	report, err = f.Command(ctx, "repair", nil, map[string]string{
+		"dry_run": "false",
+		"confirm": "REPAIR",
+		"reset":   "true",
+	})
+	if err != nil {
+		t.Fatalf("repair with reset: %v", err)
+	}
+	if r, ok := report.(*repairReport); !ok || r.Repaired == 0 {
+		t.Fatalf("repair with reset did not rewrite the map: %+v", report)
+	}
+	if keys := mapKeysOrNil(t, rawDir, ""); len(keys) != 0 {
+		t.Fatalf("reset map still holds %v", keys)
+	}
+}
+
+// TestDirLayoutRepairValidatesSalvage pins that entries salvaged out of a
+// corrupt map are validated before being written back: repair must not replace
+// one corrupt document with another.
+func TestDirLayoutRepairValidatesSalvage(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, nil)
+	putFileForTest(t, f, "good.txt", "a")
+	setmetaForTest(t, f, "good.txt", "mode", "0700")
+
+	// Wrong checksum plus entries that cannot be served: an invalid mode, a bad
+	// key and an oversized symlink target.
+	damaged := `{"v":2,"crc":"00000000","entries":{` +
+		`"good.txt":{"mode":"0700"},` +
+		`"badmode.txt":{"mode":"not-a-mode"},` +
+		`"bad/name":{"mode":"0600"},` +
+		`"biglink.txt":{"symlink":"` + strings.Repeat("x", maxLinkTargetSize+1) + `"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(rawDir, defaultSidecarPrefix), []byte(damaged), 0o644); err != nil {
+		t.Fatalf("write damaged map: %v", err)
+	}
+
+	report, err := f.Command(ctx, "repair", nil, map[string]string{
+		"dry_run": "false",
+		"confirm": "REPAIR",
+	})
+	if err != nil {
+		t.Fatalf("repair: %v", err)
+	}
+	r, ok := report.(*repairReport)
+	if !ok || r.Repaired != 1 {
+		t.Fatalf("repair report = %+v", report)
+	}
+	requireKeys(t, readMapDoc(t, rawDir, ""), "good.txt")
+	if len(r.InvalidKeys) == 0 {
+		t.Fatalf("repair did not report the dropped entries: %+v", r)
+	}
+}
