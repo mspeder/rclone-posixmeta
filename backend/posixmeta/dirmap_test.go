@@ -391,7 +391,9 @@ func TestDirLayoutCorruptMapFailsClosed(t *testing.T) {
 
 func TestDirLayoutOnCorruptWarnServesDefaults(t *testing.T) {
 	ctx := context.Background()
-	f, rawDir := dirLayoutFs(t, map[string]string{"on_corrupt": onCorruptWarn})
+	// A non-zero cache_ttl is what makes the second read a cache hit: with
+	// cache_ttl=0 every read reloads and the cached-state path is never taken.
+	f, rawDir := dirLayoutFs(t, map[string]string{"on_corrupt": onCorruptWarn, "cache_ttl": "5m"})
 	putFileForTest(t, f, "a.txt", "a")
 	setmetaForTest(t, f, "a.txt", "mode", "0700")
 
@@ -399,6 +401,8 @@ func TestDirLayoutOnCorruptWarnServesDefaults(t *testing.T) {
 	if err := os.WriteFile(mapPath, []byte("{ not json"), 0o644); err != nil {
 		t.Fatalf("corrupt map: %v", err)
 	}
+	// Forget the cached state so the next read actually loads the corruption.
+	f.dropAllMaps()
 	before, _ := os.ReadFile(mapPath)
 
 	if meta := metadataForTest(t, f, "a.txt"); meta["mode"] != "0644" {
@@ -406,6 +410,20 @@ func TestDirLayoutOnCorruptWarnServesDefaults(t *testing.T) {
 	}
 	if _, err := f.List(ctx, ""); err != nil {
 		t.Fatalf("List with on_corrupt=warn: %v", err)
+	}
+	// "Serve defaults" must hold for every read, including the ones served from
+	// the cached corrupt state: the first read used to succeed and every later
+	// one to fail with the corruption error.
+	for i := 0; i < 3; i++ {
+		if meta := metadataForTest(t, f, "a.txt"); meta["mode"] != "0644" {
+			t.Fatalf("read %d: metadata = %v, want the default mode", i, meta)
+		}
+		if _, err := f.List(ctx, ""); err != nil {
+			t.Fatalf("read %d: List with on_corrupt=warn: %v", i, err)
+		}
+	}
+	if stats := f.cacheStatsSnapshot(); stats["corrupt_maps"] != 1 {
+		t.Fatalf("cachestats = %v, want the corrupt map to stay visible", stats)
 	}
 	if _, err := f.Command(ctx, "setmeta", []string{"a.txt"}, map[string]string{"mode": "0755"}); err == nil {
 		t.Fatal("writes must still be refused on a corrupt map")

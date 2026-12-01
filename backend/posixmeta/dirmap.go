@@ -160,11 +160,29 @@ type mapLoad struct {
 func (st *mapState) dirty() bool { return st.gen != st.written }
 
 // mapStateError returns the state's corruption error under the lock (the field
-// is refreshed in place by concurrent loads).
+// is refreshed in place by concurrent loads). Mutations use it, so a corrupt map
+// is never modified - not even when on_corrupt=warn relaxes the reads.
 func (f *Fs) mapStateError(st *mapState) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return st.corrupt
+}
+
+// mapReadError returns the error a *read* must report for st.
+//
+// A corrupt map fails closed, except under on_corrupt=warn, which serves default
+// attributes: the state keeps the error so cachestats and every mutation path
+// still see it, but a read is not an error. Returning st.corrupt unconditionally
+// (as the cache-hit path did) made the first read succeed and every later read
+// of the same cached directory fail.
+func (f *Fs) mapReadError(st *mapState) error {
+	f.mu.Lock()
+	corrupt := st.corrupt
+	f.mu.Unlock()
+	if corrupt == nil || f.opt.OnCorrupt == onCorruptWarn {
+		return nil
+	}
+	return corrupt
 }
 
 func (st *mapState) size() int64 {
@@ -558,9 +576,8 @@ func (f *Fs) mapStateFor(ctx context.Context, dir string) (*mapState, error) {
 				f.mapsLRU.MoveToBack(st.elem)
 			}
 			f.cacheStat.hits++
-			err := st.corrupt
 			f.mu.Unlock()
-			return st, err
+			return st, f.mapReadError(st)
 		}
 		if ml, ok := f.mapLoads[dir]; ok {
 			f.mu.Unlock()
