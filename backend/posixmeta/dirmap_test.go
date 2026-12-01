@@ -1152,6 +1152,66 @@ func TestDirLayoutChangeNotifyDropsTouchedMap(t *testing.T) {
 	}
 }
 
+// reversedListFs wraps a wrapped remote whose listings are returned in reverse
+// order, so a test can pin behaviour that must not depend on the order in which
+// a backend happens to list a directory (real backends return readdir order).
+type reversedListFs struct {
+	fs.Fs
+}
+
+func (r reversedListFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	entries, err := r.Fs.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make(fs.DirEntries, len(entries))
+	for i, entry := range entries {
+		out[len(entries)-1-i] = entry
+	}
+	return out, nil
+}
+
+// TestDirLayoutRmdirKeepsMapWhenDirNotEmpty pins that a failed Rmdir of a
+// non-empty directory leaves its map (and therefore its children's metadata)
+// alone, whatever order the wrapped backend lists the directory in. The map is
+// one of the objects a removal attempt has to step over, so a delete-as-you-go
+// scan could drop it before discovering that the directory is not empty.
+func TestDirLayoutRmdirKeepsMapWhenDirNotEmpty(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, nil)
+	if err := f.Mkdir(ctx, "d"); err != nil {
+		t.Fatalf("Mkdir(d): %v", err)
+	}
+	putFileForTest(t, f, "d/a.txt", "a")
+	setmetaForTest(t, f, "d/a.txt", "mode", "0700")
+	setmetaForTest(t, f, "d", "uid", "2001")
+	// Reverse the listing so the map object is inspected before a.txt.
+	f.wrapped = reversedListFs{f.wrapped}
+
+	if err := f.Rmdir(ctx, "d"); err == nil {
+		t.Fatal("Rmdir of a non-empty directory must fail")
+	}
+	// The directory's own map, holding a.txt's attributes, must survive.
+	requireKeys(t, readMapDoc(t, rawDir, "d"), "a.txt")
+	if meta := metadataForTest(t, f, "d/a.txt"); meta["mode"] != "0700" {
+		t.Fatalf("d/a.txt metadata after the failed Rmdir = %v, want mode 0700", meta)
+	}
+	// The parent's map still holds d's own attributes.
+	doc := readMapDoc(t, rawDir, "")
+	if _, ok := doc.Entries["d"]; !ok {
+		t.Fatalf("parent map lost d's attributes: %+v", doc.Entries)
+	}
+
+	// Once the directory is genuinely empty, the rmdir fallback still works:
+	// the map is removed and the directory disappears.
+	if err := f.Purge(ctx, "d"); err != nil {
+		t.Fatalf("Purge(d): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rawDir, "d")); !os.IsNotExist(err) {
+		t.Fatalf("directory d still present after purge: %v", err)
+	}
+}
+
 // TestIsMapStagingNameRequiresPrefix pins that a staging object is only
 // recognised when it actually carries the sidecar prefix. Without that check a
 // user object called `.tmp` (or `.tmp.<anything>`) looks like a staging object

@@ -1299,16 +1299,28 @@ func (f *Fs) rmdirMap(ctx context.Context, dir string) error {
 		if lerr != nil {
 			return err
 		}
-		removed := false
+		// Classify first, remove afterwards: the map holding the directory's
+		// children is the first object in a listing, so deleting as we go would
+		// drop it before a real entry further down proves the directory is not
+		// empty - and the children of a directory that still exists would lose
+		// their metadata.
+		var removable []string
 		for _, entry := range entries {
 			base := path.Base(strings.TrimSuffix(entry.Remote(), "/"))
 			if base == f.opt.SidecarPrefix || isMapStagingName(base, f.opt.SidecarPrefix) {
-				if rerr := removeObjectRaw(ctx, f.base, f.absRemote(entry.Remote())); rerr == nil {
-					removed = true
-				}
+				removable = append(removable, entry.Remote())
 				continue
 			}
-			return err // a real entry is still there
+			return err // a real entry is still there: remove nothing
+		}
+		if len(removable) == 0 {
+			return err
+		}
+		removed := false
+		for _, remote := range removable {
+			if rerr := removeObjectRaw(ctx, f.base, f.absRemote(remote)); rerr == nil {
+				removed = true
+			}
 		}
 		if !removed {
 			return err
