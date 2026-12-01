@@ -1052,6 +1052,12 @@ func (f *Fs) writeMapDoc(ctx context.Context, dir string, entries map[string]*si
 	if err != nil {
 		return err
 	}
+	// The same limits decodeMap enforces: a document we cannot load again must
+	// never be written, or repair would replace an unreadable map with another
+	// unreadable one.
+	if f.opt.MapMaxEntries > 0 && len(entries) > f.opt.MapMaxEntries {
+		return fmt.Errorf("posixmeta: map %q would hold %d entries, more than map_max_entries (%d)", mapPath, len(entries), f.opt.MapMaxEntries)
+	}
 	if f.opt.MapMaxBytes > 0 && int64(len(payload)) > int64(f.opt.MapMaxBytes) {
 		return fmt.Errorf("posixmeta: map %q would be %d bytes, more than map_max_bytes (%d)", mapPath, len(payload), int64(f.opt.MapMaxBytes))
 	}

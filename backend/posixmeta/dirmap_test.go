@@ -1638,3 +1638,35 @@ func TestDirLayoutMapByteAccountingIsExact(t *testing.T) {
 	setmetaForTest(t, f, "b.txt", "mode", "0644")
 	check("after reverting b.txt")
 }
+
+// A map that decodeMap would refuse must never be written: repair wrote
+// salvaged/deduplicated documents through writeMapDoc, which only enforced
+// map_max_bytes, so an over-populated map could be rewritten and then rejected
+// again on the next load.
+func TestDirLayoutWriteMapDocEnforcesEntryLimit(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, map[string]string{"map_max_entries": "2"})
+	entries := map[string]*sidecarData{
+		"a.txt": {Version: mapSchemaVersion, Mode: "0700"},
+		"b.txt": {Version: mapSchemaVersion, Mode: "0700"},
+		"c.txt": {Version: mapSchemaVersion, Mode: "0700"},
+	}
+	if err := f.writeMapDoc(ctx, "big", entries); err == nil {
+		t.Fatalf("writeMapDoc accepted %d entries, more than map_max_entries", len(entries))
+	} else if !strings.Contains(err.Error(), "map_max_entries") {
+		t.Fatalf("writeMapDoc error = %v, want map_max_entries", err)
+	}
+	if _, err := os.Stat(filepath.Join(rawDir, "big", defaultSidecarPrefix)); !os.IsNotExist(err) {
+		t.Fatalf("writeMapDoc left a map behind despite refusing it: %v", err)
+	}
+
+	// Within the limit it still writes, so the guard is not simply refusing
+	// everything.
+	delete(entries, "c.txt")
+	if err := f.writeMapDoc(ctx, "big", entries); err != nil {
+		t.Fatalf("writeMapDoc with %d entries: %v", len(entries), err)
+	}
+	if _, err := os.Stat(filepath.Join(rawDir, "big", defaultSidecarPrefix)); err != nil {
+		t.Fatalf("writeMapDoc did not write the map: %v", err)
+	}
+}
