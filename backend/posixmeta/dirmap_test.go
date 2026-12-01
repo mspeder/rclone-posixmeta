@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1293,5 +1296,92 @@ func TestDirLayoutRepairKeepsUserDotTmpObjects(t *testing.T) {
 		if string(payload) != "user payload" {
 			t.Fatalf("user object %q was rewritten: %q", path, payload)
 		}
+	}
+}
+
+// failOnceMapPutFs fails the next upload of a directory map object, then
+// behaves normally. It drives the transient-failure path of a metadata move
+// without needing a real remote error.
+type failOnceMapPutFs struct {
+	fs.Fs
+	mu   sync.Mutex
+	left int
+}
+
+func (r *failOnceMapPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if strings.HasPrefix(path.Base(src.Remote()), defaultSidecarPrefix) {
+		r.mu.Lock()
+		fail := r.left > 0
+		if fail {
+			r.left--
+		}
+		r.mu.Unlock()
+		if fail {
+			return nil, errors.New("injected map write failure")
+		}
+	}
+	return r.Fs.Put(ctx, in, src, options...)
+}
+
+// mapKeysOrNil returns the keys of dir's map, or nil when it has none.
+func mapKeysOrNil(t *testing.T, rawDir, dir string) map[string]struct{} {
+	t.Helper()
+	payload, err := os.ReadFile(filepath.Join(rawDir, dir, defaultSidecarPrefix))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read map of %q: %v", dir, err)
+	}
+	var doc sidecarMap
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		t.Fatalf("parse map of %q: %v", dir, err)
+	}
+	out := make(map[string]struct{}, len(doc.Entries))
+	for k := range doc.Entries {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+// TestDirLayoutMoveKeepsMetadataWhenMapWriteFails pins that a move whose
+// metadata write fails never loses the attributes: they must stay at the source
+// (or land at the destination), because the payload has already moved and the
+// caller must not treat a failed move as "the source had no metadata".
+func TestDirLayoutMoveKeepsMetadataWhenMapWriteFails(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, nil)
+	for _, dir := range []string{"a", "b"} {
+		if err := f.Mkdir(ctx, dir); err != nil {
+			t.Fatalf("Mkdir(%s): %v", dir, err)
+		}
+	}
+	putFileForTest(t, f, "a/f.txt", "x")
+	setmetaForTest(t, f, "a/f.txt", "mode", "0700")
+
+	// Fail the next map write: the destination map cannot be published.
+	f.base = &failOnceMapPutFs{Fs: f.base, left: 1}
+
+	obj, err := f.NewObject(ctx, "a/f.txt")
+	if err != nil {
+		t.Fatalf("NewObject(a/f.txt): %v", err)
+	}
+	if _, err := f.Move(ctx, obj, "b/f.txt"); err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+
+	// Flush whatever the failed move left dirty, then look at the remote.
+	if err := f.flushAllPending(ctx); err != nil {
+		t.Fatalf("flushAllPending: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rawDir, "b", "f.txt")); err != nil {
+		t.Fatalf("payload b/f.txt missing: %v", err)
+	}
+	aKeys := mapKeysOrNil(t, rawDir, "a")
+	bKeys := mapKeysOrNil(t, rawDir, "b")
+	_, inA := aKeys["f.txt"]
+	_, inB := bKeys["f.txt"]
+	if !inA && !inB {
+		t.Fatalf("metadata of a/f.txt was lost (a=%v b=%v)", aKeys, bKeys)
 	}
 }

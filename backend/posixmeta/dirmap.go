@@ -1080,18 +1080,25 @@ func (f *Fs) moveSidecarAbs(ctx context.Context, srcAbs, dstAbs, srcSidecar, dst
 	if _, err := f.mapApply(ctx, dstAbs, sc, modTime); err != nil {
 		return false, err
 	}
-	if _, err := f.mapApply(ctx, srcAbs, nil, time.Time{}); err != nil {
-		return false, err
-	}
-	if err := f.mapWrite(ctx, f.mapDirOf(dstAbs)); err != nil {
-		return false, err
-	}
-	if f.mapDirOf(srcAbs) != f.mapDirOf(dstAbs) {
-		if err := f.mapWrite(ctx, f.mapDirOf(srcAbs)); err != nil {
+	// Publish in an order that never loses the metadata: the destination is
+	// written before the source key is dropped, so a failed write leaves the
+	// source's attributes in place on the remote instead of removing them and
+	// then failing to store them at the destination.
+	if f.mapDirOf(srcAbs) == f.mapDirOf(dstAbs) {
+		// One map holds both keys: publish them together, so the remote goes
+		// from "attributes at src" to "attributes at dst" in a single write.
+		if _, err := f.mapApply(ctx, srcAbs, nil, time.Time{}); err != nil {
 			return false, err
 		}
+		return true, f.mapWrite(ctx, f.mapDirOf(dstAbs))
 	}
-	return true, nil
+	if err := f.mapWrite(ctx, f.mapDirOf(dstAbs)); err != nil {
+		return true, err
+	}
+	if _, err := f.mapApply(ctx, srcAbs, nil, time.Time{}); err != nil {
+		return true, err
+	}
+	return true, f.mapWrite(ctx, f.mapDirOf(srcAbs))
 }
 
 // sortedLinkTargets returns the link targets of links in a stable order.

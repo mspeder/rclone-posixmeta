@@ -1469,9 +1469,11 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		fs.CountError(ctx, merr)
 		fs.Errorf(f, "posixmeta: failed to move sidecar %q -> %q: %v", srcSidecar, dstSidecar, merr)
 	}
-	if !movedSidecar {
-		// Without source metadata the destination must not keep the metadata of
-		// the object it just replaced.
+	// Without source metadata the destination must not keep the metadata of the
+	// object it just replaced. A failed move is not "no source metadata": the
+	// metadata is still at the source, so deleting the destination's copy would
+	// lose it entirely.
+	if !movedSidecar && merr == nil {
 		if derr := f.deleteSidecarAbsImmediate(ctx, dstAbs); derr != nil {
 			fs.Debugf(f, "posixmeta: cannot remove stale sidecar for %q: %v", remote, derr)
 		}
