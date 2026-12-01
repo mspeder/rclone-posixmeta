@@ -252,6 +252,23 @@ func (f *Fs) invalidateCache(remote string) {
 	f.invalidateCacheAbs(f.absRemote(remote))
 }
 
+// invalidateAfterLocalMutation drops the cached state of absRemote after a
+// mutation this process performed.
+//
+// In the dir layout the mutation went through mapApply, which updates the map
+// state in place under the lock: the cached state already *is* the new truth, so
+// dropping it only forces a full re-read (a remote GET plus a JSON decode) on the
+// next stat of that directory - once per rename or delete, which is exactly the
+// traffic metadata sidecars are meant to avoid. In the sparse layout a sidecar is
+// a single small entry per path, so dropping it is cheap and keeps one code path.
+func (f *Fs) invalidateAfterLocalMutation(absRemote string) {
+	if f.dirMode {
+		return
+	}
+	f.invalidateCacheAbs(absRemote)
+}
+
+// invalidateCacheAbs forgets everything cached about absRemote.
 func (f *Fs) invalidateCacheAbs(absRemote string) {
 	if f.dirMode {
 		// The map of the entry's directory holds its attributes, and a directory

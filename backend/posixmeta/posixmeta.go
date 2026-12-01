@@ -1479,8 +1479,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		}
 	}
 
-	f.invalidateCacheAbs(srcAbs)
-	f.invalidateCacheAbs(dstAbs)
+	// The map states were maintained by mapApply, so a dir-layout move leaves
+	// nothing stale to drop; a sparse sidecar entry is small and cheap to drop.
+	f.invalidateAfterLocalMutation(srcAbs)
+	f.invalidateAfterLocalMutation(dstAbs)
 	return f.wrapObject(movedRaw), nil
 }
 

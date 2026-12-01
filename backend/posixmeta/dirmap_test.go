@@ -1487,6 +1487,39 @@ func TestDirLayoutRepairValidatesSalvage(t *testing.T) {
 	}
 }
 
+// TestDirLayoutMoveKeepsMapCached pins that a rename does not throw away the
+// map state it just updated: mapApply already made the cached state the truth,
+// so dropping it only added a remote read on the next stat of either directory.
+func TestDirLayoutMoveKeepsMapCached(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, map[string]string{"cache_ttl": "5m"})
+	for _, dir := range []string{"a", "b"} {
+		if err := f.Mkdir(ctx, dir); err != nil {
+			t.Fatalf("Mkdir(%s): %v", dir, err)
+		}
+	}
+	putFileForTest(t, f, "a/f.txt", "x")
+	setmetaForTest(t, f, "a/f.txt", "mode", "0700")
+
+	obj, err := f.NewObject(ctx, "a/f.txt")
+	if err != nil {
+		t.Fatalf("NewObject: %v", err)
+	}
+	if _, err := f.Move(ctx, obj, "b/f.txt"); err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+	if !mapStateLoaded(f, "a") || !mapStateLoaded(f, "b") {
+		t.Fatal("Move dropped the map state of a directory it had just updated")
+	}
+	// Served from the cached state, and still correct.
+	if meta := metadataForTest(t, f, "b/f.txt"); meta["mode"] != "0700" {
+		t.Fatalf("b/f.txt metadata = %v, want mode 0700", meta)
+	}
+	if keys := mapKeysOrNil(t, rawDir, "a"); len(keys) != 0 {
+		t.Fatalf("source map still holds %v", keys)
+	}
+}
+
 // TestDirLayoutMapByteAccountingIsExact pins that the global map byte counter
 // tracks the cached maps. cache_max_size is enforced against it, so a counter
 // that misses the deltas of an update stops bounding anything: it either evicts
