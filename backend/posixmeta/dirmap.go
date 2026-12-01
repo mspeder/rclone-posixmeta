@@ -353,7 +353,14 @@ func uniqueStageID() string {
 // (`<prefix>.tmp` or `<prefix>.tmp.<id>`) rather than an entry's sidecar. A real
 // entry named `tmp...` produces `<prefix>.tmp...` and is still a per-entry
 // sidecar, so the match is on the exact name or a dotted suffix.
+//
+// The prefix itself must be present: without that check a user object named
+// `.tmp` or `.tmp.1` would be classified as a staging object and deleted by
+// repair and by Rmdir.
 func isMapStagingName(base, prefix string) bool {
+	if !strings.HasPrefix(base, prefix) {
+		return false
+	}
 	name := strings.TrimPrefix(base, prefix)
 	return name == mapTempPrefix || strings.HasPrefix(name, mapTempPrefix+".")
 }

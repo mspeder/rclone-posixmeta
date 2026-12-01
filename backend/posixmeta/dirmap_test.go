@@ -1151,3 +1151,69 @@ func TestDirLayoutChangeNotifyDropsTouchedMap(t *testing.T) {
 		t.Fatal("payload notification dropped the map of d")
 	}
 }
+
+// TestIsMapStagingNameRequiresPrefix pins that a staging object is only
+// recognised when it actually carries the sidecar prefix. Without that check a
+// user object called `.tmp` (or `.tmp.<anything>`) looks like a staging object
+// and is deleted by repair and by Rmdir.
+func TestIsMapStagingNameRequiresPrefix(t *testing.T) {
+	const prefix = ".posixmeta"
+	tests := []struct {
+		base string
+		want bool
+	}{
+		{prefix + ".tmp", true},
+		{prefix + ".tmp.4242-1", true},
+		{prefix + ".tmp.abc", true},
+		{".tmp", false},
+		{".tmp.1", false},
+		{"tmp", false},
+		{prefix + ".tmpfile", false},
+		{prefix + ".a.txt", false},
+		{prefix, false},
+	}
+	for _, tc := range tests {
+		if got := isMapStagingName(tc.base, prefix); got != tc.want {
+			t.Errorf("isMapStagingName(%q) = %v, want %v", tc.base, got, tc.want)
+		}
+	}
+}
+
+// TestDirLayoutRepairKeepsUserDotTmpObjects pins that repair only removes the
+// backend's own staging objects, never a user file that merely looks like one.
+func TestDirLayoutRepairKeepsUserDotTmpObjects(t *testing.T) {
+	ctx := context.Background()
+	f, rawDir := dirLayoutFs(t, nil)
+	putFileForTest(t, f, "a.txt", "a")
+	setmetaForTest(t, f, "a.txt", "mode", "0700")
+	// User data, not staging objects.
+	userPaths := []string{
+		filepath.Join(rawDir, ".tmp"),
+		filepath.Join(rawDir, ".tmp.1"),
+		filepath.Join(rawDir, ".tmp.keep"),
+	}
+	for _, path := range userPaths {
+		writeFile(t, path, "user payload")
+	}
+
+	report, err := f.Command(ctx, "repair", nil, map[string]string{
+		"dry_run": "false",
+		"confirm": "REPAIR",
+		"min_age": "0s",
+	})
+	if err != nil {
+		t.Fatalf("repair: %v", err)
+	}
+	if r, ok := report.(*repairReport); !ok || r.Temps != 0 {
+		t.Fatalf("repair removed staging objects (%+v)", report)
+	}
+	for _, path := range userPaths {
+		payload, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("user object %q was deleted by repair: %v", path, err)
+		}
+		if string(payload) != "user payload" {
+			t.Fatalf("user object %q was rewritten: %q", path, payload)
+		}
+	}
+}
