@@ -14,6 +14,8 @@ test_go_unit_backend() {
 	local log="$PM_SCRATCH/go-test.log"
 	(
 		cd "$repo_root" || exit 1
-		go test ./backend/posixmeta/ -count=1
+		# -race: the backend is heavily concurrent (worker pool, cache, single
+		# flight, atexit flush) and the shutdown paths are only exercised here.
+		go test -race ./backend/posixmeta/ -count=1
 	) 2>&1 | tee "$log"
 }

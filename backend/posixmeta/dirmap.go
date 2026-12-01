@@ -396,19 +396,8 @@ func (f *Fs) mapEvictLocked(keep string) (evicted int) {
 	maxEntries := f.opt.CacheMaxEntries
 	maxBytes := int64(f.opt.CacheMaxSize)
 	for (maxEntries > 0 && len(f.maps) > maxEntries) || (maxBytes > 0 && f.mapBytes > maxBytes) {
-		victim := ""
-		for front := f.mapsLRU.Front(); front != nil; front = front.Next() {
-			dir := front.Value.(string)
-			if dir == keep {
-				continue
-			}
-			if st := f.maps[dir]; st != nil && st.dirty() {
-				continue
-			}
-			victim = dir
-			break
-		}
-		if victim == "" {
+		victim, ok := f.mapVictimLocked(keep)
+		if !ok {
 			break
 		}
 		f.mapCacheRemoveLocked(victim)
@@ -416,6 +405,25 @@ func (f *Fs) mapEvictLocked(keep string) (evicted int) {
 	}
 	f.cacheStat.evictions += uint64(evicted)
 	return evicted
+}
+
+// mapVictimLocked returns the least recently used clean map that is not keep.
+//
+// The boolean result matters: "" is the base root's map directory, so an empty
+// key cannot double as the "no victim" sentinel without stopping eviction while
+// the cache is still over its caps.
+func (f *Fs) mapVictimLocked(keep string) (string, bool) {
+	for front := f.mapsLRU.Front(); front != nil; front = front.Next() {
+		dir, ok := front.Value.(string)
+		if !ok || dir == keep {
+			continue
+		}
+		if st := f.maps[dir]; st != nil && st.dirty() {
+			continue
+		}
+		return dir, true
+	}
+	return "", false
 }
 
 // mapDrop forgets a directory map so the next read reloads it. Dirty maps are
@@ -936,7 +944,14 @@ func (f *Fs) checkSparseEvidence(entries fs.DirEntries) error {
 // sidecar_layout=dir.
 func (f *Fs) checkDirEvidence(entries fs.DirEntries) error {
 	prefix := f.opt.SidecarPrefix
-	rootSidecar := f.absRemote("")
+	// The one legitimate bare-prefix object in the sparse layout is the file
+	// system root's own sidecar, whose path is sidecarPathFor(prefix, root) --
+	// "<prefix>" for a root Fs, "<prefix>.<root>" for a subpath Fs (stored
+	// outside the subtree it describes, so it never appears in a listing of the
+	// root's contents). Comparing against the root path itself, as an earlier
+	// version did, never matched and made every listing of a root with
+	// attributes fail with a bogus layout mismatch.
+	rootSidecar := f.sidecarRemote(f.absRemote(""))
 	for _, entry := range entries {
 		remote := entry.Remote()
 		if path.Base(strings.TrimSuffix(remote, "/")) != prefix {
@@ -963,36 +978,7 @@ func (f *Fs) flushAllMaps(ctx context.Context) error {
 	failedBefore := f.writeStat.failed
 	f.mu.Unlock()
 
-	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		firstErr error
-		sem      = make(chan struct{}, max(1, f.opt.WritebackWorkers))
-	)
-	for _, dir := range dirs {
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = ctx.Err()
-			}
-			mu.Unlock()
-		}
-		wg.Add(1)
-		go func(dir string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if err := f.flushPendingAbs(ctx, dir); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-			}
-		}(dir)
-	}
-	wg.Wait()
+	firstErr := runParallel(ctx, dirs, f.opt.WritebackWorkers, f.flushPendingAbs)
 	if firstErr == nil {
 		f.mu.Lock()
 		if f.writeStat.failed > failedBefore {

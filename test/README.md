@@ -33,7 +33,7 @@ wrappers around the same entry point.
 test/
   run.sh                  # runner: build, discovery, execution, reporting
   lib/harness.sh          # assertions, isolation, config generation, mounts
-  suites/00-go-unit.sh    # go test ./backend/posixmeta/
+  suites/00-go-unit.sh    # go test -race ./backend/posixmeta/
   suites/01-cli.sh        # sidecars, inheritance, hiding, move/delete (no mount)
   suites/02-mount-crypt.sh# FUSE mount over crypt(local) -> posixmeta
 ```

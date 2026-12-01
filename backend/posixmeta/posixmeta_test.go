@@ -929,19 +929,46 @@ func TestSetMetadataIgnoresAtimeCtimeAndReverts(t *testing.T) {
 
 func TestPutRejectsSidecarPath(t *testing.T) {
 	ctx := context.Background()
-	rawDir := t.TempDir()
-	f := newTestFs(t, rawDir, nil)
+	// The guard must not depend on hide_sidecars: hiding is a display policy,
+	// while a payload accepted at a sidecar path would be parsed as metadata for
+	// that entry (arbitrary mode/uid/gid) on the next read.
+	for _, hide := range []string{"true", "false"} {
+		t.Run("hide_sidecars="+hide, func(t *testing.T) {
+			rawDir := t.TempDir()
+			f := newTestFs(t, rawDir, map[string]string{"hide_sidecars": hide})
 
-	src := object.NewStaticObjectInfo(sidecarRel("x.txt"), time.Now(), 1, true, nil, f.wrapped)
-	_, err := f.Put(ctx, strings.NewReader("x"), src)
-	if err == nil {
-		t.Fatal("expected Put to reject a sidecar path")
+			src := object.NewStaticObjectInfo(sidecarRel("x.txt"), time.Now(), 1, true, nil, f.wrapped)
+			_, err := f.Put(ctx, strings.NewReader("x"), src)
+			if err == nil {
+				t.Fatal("expected Put to reject a reserved sidecar path")
+			}
+			if !strings.Contains(err.Error(), "reserved sidecar path") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(rawDir, sidecarRel("x.txt"))); !os.IsNotExist(statErr) {
+				t.Fatalf("sidecar path must not be written (stat err=%v)", statErr)
+			}
+		})
 	}
-	if !strings.Contains(err.Error(), "cannot write directly to sidecar path") {
-		t.Fatalf("unexpected error: %v", err)
+}
+
+func TestPutRejectsBarePrefixButAllowsLookalike(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"hide_sidecars": "false"})
+
+	// The bare prefix names the remote root's own sidecar (sparse layout) or the
+	// directory map (dir layout): both are backend-owned.
+	src := object.NewStaticObjectInfo(defaultSidecarPrefix, time.Now(), 1, true, nil, f.wrapped)
+	if _, err := f.Put(ctx, strings.NewReader("x"), src); err == nil {
+		t.Fatal("expected Put to reject the bare sidecar prefix")
 	}
-	if _, statErr := os.Stat(filepath.Join(rawDir, sidecarRel("x.txt"))); !os.IsNotExist(statErr) {
-		t.Fatalf("sidecar path must not be written (stat err=%v)", statErr)
+
+	// A name that merely starts with the same characters is ordinary user data.
+	lookalike := defaultSidecarPrefix + "x"
+	src = object.NewStaticObjectInfo(lookalike, time.Now(), 3, true, nil, f.wrapped)
+	if _, err := f.Put(ctx, strings.NewReader("abc"), src); err != nil {
+		t.Fatalf("Put(%q): %v", lookalike, err)
 	}
 }
 
@@ -1518,4 +1545,246 @@ func TestCacheConcurrentAccess(t *testing.T) {
 		t.Fatalf("cacheBytes = %d after concurrent access, want <= 10240", bytes)
 	}
 	assertCacheConsistent(t, f)
+}
+
+// --- Regression tests for review findings -----------------------------------
+
+// The base root's own sparse sidecar is the bare prefix stored inside it. The
+// layout-mismatch check must exempt exactly that path: it used to compare
+// against the root's own path, so `rclone backend setmeta pm: -o uid=...` made
+// every later List/ListR fail and the mount unusable.
+func TestListRootWithOwnSidecar(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	writeFile(t, filepath.Join(rawDir, "a.txt"), "hello")
+	writeFile(t, filepath.Join(rawDir, defaultSidecarPrefix), `{"v":1,"uid":"2001","gid":"2002"}`)
+
+	f := newTestFs(t, rawDir, nil)
+
+	entries, err := f.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List of a root with its own sidecar: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Remote() == defaultSidecarPrefix {
+			t.Fatal("root sidecar leaked into the listing")
+		}
+	}
+	noop := func(fs.DirEntries) error { return nil }
+	if err := f.ListR(ctx, "", noop); err != nil {
+		t.Fatalf("ListR of a root with its own sidecar: %v", err)
+	}
+
+	// The same failure is what `rclone backend setmeta pm: -o uid=...` triggers:
+	// the root's attributes land in the bare prefix inside the remote root.
+	res, err := f.Command(ctx, "setmeta", []string{""}, map[string]string{"uid": "2001", "gid": "2002"})
+	if err != nil {
+		t.Fatalf("setmeta on the root: %v", err)
+	}
+	rootMeta, ok := res.(fs.Metadata)
+	if !ok {
+		t.Fatalf("setmeta returned %T, want fs.Metadata", res)
+	}
+	if rootMeta["uid"] != "2001" || rootMeta["gid"] != "2002" {
+		t.Fatalf("root metadata = %v, want uid=2001 gid=2002", rootMeta)
+	}
+	if _, err := os.Stat(filepath.Join(rawDir, defaultSidecarPrefix)); err != nil {
+		t.Fatalf("root sidecar missing: %v", err)
+	}
+	if _, err := f.List(ctx, ""); err != nil {
+		t.Fatalf("List after setmeta on the root: %v", err)
+	}
+	if err := f.ListR(ctx, "", noop); err != nil {
+		t.Fatalf("ListR after setmeta on the root: %v", err)
+	}
+}
+
+// A subpath Fs keeps its own attributes outside the subtree it describes, so the
+// listing of its contents must stay unaffected by that sidecar.
+func TestListSubpathRootWithSidecarOutside(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	writeFile(t, filepath.Join(rawDir, "d", "a.txt"), "hello")
+	writeFile(t, filepath.Join(rawDir, sidecarRel("d")), `{"v":1,"mode":"0750"}`)
+
+	f := newTestFsAt(t, rawDir, "d", nil)
+	if _, err := f.List(ctx, ""); err != nil {
+		t.Fatalf("List of a subpath root: %v", err)
+	}
+	if err := f.ListR(ctx, "", func(fs.DirEntries) error { return nil }); err != nil {
+		t.Fatalf("ListR of a subpath root: %v", err)
+	}
+}
+
+// Only the root's own sidecar may be a bare prefix: the same name inside a
+// subdirectory is a dir-layout map and must be reported as a mismatch.
+func TestListRejectsBarePrefixInSubdirectory(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	writeFile(t, filepath.Join(rawDir, "d", "a.txt"), "hello")
+	writeFile(t, filepath.Join(rawDir, "d", defaultSidecarPrefix), `{"v":2}`)
+
+	f := newTestFs(t, rawDir, nil)
+	if _, err := f.List(ctx, "d"); err == nil {
+		t.Fatal("a bare prefix inside a subdirectory must be reported as a layout mismatch")
+	}
+}
+
+// runParallel must never release a worker slot it did not acquire: the flush
+// paths used to spawn a goroutine on the ctx.Done() branch without a token,
+// which left wg.Wait() blocked forever (and with it the atexit flush).
+func TestRunParallelDoesNotDeadlockOnCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+	busy := make(chan struct{})
+	var once sync.Once
+
+	fn := func(ctx context.Context, item string) error {
+		once.Do(func() { close(busy) })
+		<-release
+		return errors.New("injected write failure")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runParallel(ctx, []string{"a", "b", "c", "d", "e"}, 1, fn)
+	}()
+
+	<-busy   // the single worker holds the only slot
+	cancel() // no further slot may be handed out
+	close(release)
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("runParallel must report the injected failure or ctx.Err()")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runParallel deadlocked after the context was cancelled")
+	}
+}
+
+// A cancelled context must make the flush return, not hang: CleanUp, Shutdown
+// and the atexit handler all call it.
+func TestFlushAllPendingWithCancelledContext(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{"writeback_delay": "1h"})
+	for i := 0; i < 8; i++ {
+		if err := f.scheduleSidecarUpdate(ctx, fmt.Sprintf("d/f%d.txt", i), &sidecarData{
+			Version: sidecarSchemaVersion,
+			Mode:    "0700",
+		}); err != nil {
+			t.Fatalf("scheduleSidecarUpdate: %v", err)
+		}
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.flushAllPending(cctx) }()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("flushAllPending with a cancelled context must report an error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("flushAllPending deadlocked on a cancelled context")
+	}
+}
+
+// "" is the cache key of the base root entry, not a "no victim" sentinel: the
+// eviction must be able to pick it, otherwise the cache stays over its caps
+// while every ancestor walk keeps that entry warm.
+func TestCacheEvictsRootEntryWhenItIsLRU(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	f := newTestFs(t, rawDir, map[string]string{
+		"cache_ttl":         "5m",
+		"cache_max_entries": "2",
+		"cache_max_size":    "0",
+	})
+
+	if _, err := f.getSidecarAbs(ctx, ""); err != nil {
+		t.Fatalf("getSidecarAbs(root): %v", err)
+	}
+	for _, remote := range []string{"d/a.txt", "d/b.txt"} {
+		if _, err := f.getSidecarAbs(ctx, remote); err != nil {
+			t.Fatalf("getSidecarAbs(%q): %v", remote, err)
+		}
+	}
+
+	f.mu.Lock()
+	_, rootCached := f.cache[""]
+	entries := len(f.cache)
+	f.mu.Unlock()
+	if rootCached {
+		t.Fatal("the base root entry must be evictable")
+	}
+	if entries > 2 {
+		t.Fatalf("cache holds %d entries, want <= 2", entries)
+	}
+	assertCacheConsistent(t, f)
+}
+
+// A queued child update must survive an Rmdir that cannot remove the directory:
+// cancelling it would lose metadata of entries that still exist.
+func TestRmdirKeepsPendingUpdatesWhenDirNotEmpty(t *testing.T) {
+	ctx := context.Background()
+	rawDir := t.TempDir()
+	writeFile(t, filepath.Join(rawDir, "d", "x.txt"), "hello")
+	f := newTestFs(t, rawDir, map[string]string{"writeback_delay": "1h"})
+	sidecarPath := filepath.Join(rawDir, sidecarRel("d/x.txt"))
+
+	obj, err := f.NewObject(ctx, "d/x.txt")
+	if err != nil {
+		t.Fatalf("NewObject: %v", err)
+	}
+	if err := obj.(fs.SetMetadataer).SetMetadata(ctx, fs.Metadata{"mode": "0700"}); err != nil {
+		t.Fatalf("SetMetadata: %v", err)
+	}
+	if _, err := os.Stat(sidecarPath); !os.IsNotExist(err) {
+		t.Fatalf("sidecar must still be queued before Rmdir (stat err=%v)", err)
+	}
+
+	if err := f.Rmdir(ctx, "d"); err == nil {
+		t.Fatal("Rmdir of a non-empty directory must fail")
+	}
+	if _, err := os.Stat(sidecarPath); err != nil {
+		t.Fatalf("queued metadata must be persisted before the failed Rmdir: %v", err)
+	}
+	if sc := readSidecar(t, rawDir, "d/x.txt"); sc.Mode != "0700" {
+		t.Fatalf("sidecar mode = %q, want 0700", sc.Mode)
+	}
+
+	// Once the directory is really empty the Rmdir succeeds and takes the
+	// sidecars with it.
+	if err := obj.Remove(ctx); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if err := f.Rmdir(ctx, "d"); err != nil {
+		t.Fatalf("Rmdir after Remove: %v", err)
+	}
+	if _, err := os.Stat(sidecarPath); !os.IsNotExist(err) {
+		t.Fatalf("sidecar must be gone with its entry (stat err=%v)", err)
+	}
+}
+
+// The prefix becomes real object names, so anything that is not a single plain
+// path component must be refused at startup.
+func TestNewFsRejectsInvalidSidecarPrefix(t *testing.T) {
+	rawDir := t.TempDir()
+	for _, prefix := range []string{".", "..", "a/b", " .hidden", ".hidden ", "a\x00b"} {
+		if _, err := NewFs(context.Background(), "test", "", testConfig(rawDir, map[string]string{
+			"sidecar_prefix": prefix,
+		})); err == nil {
+			t.Fatalf("NewFs accepted sidecar_prefix %q", prefix)
+		}
+	}
+	if _, err := NewFs(context.Background(), "test", "", testConfig(rawDir, map[string]string{
+		"sidecar_prefix": ".hidden",
+	})); err != nil {
+		t.Fatalf("NewFs rejected a valid sidecar_prefix: %v", err)
+	}
 }

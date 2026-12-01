@@ -69,7 +69,21 @@ Forwarded to the wrapped backend, with sidecar bookkeeping around them:
   the cache is unbounded.
 * `Rmdir` removes orphaned sidecars (whose payload is gone) and retries once, so
   a hidden `.posixmeta.*` file can no longer cause an unexplainable "directory not
-  empty".
+  empty". It first flushes queued metadata for the subtree and only then quiesces
+  it, so a failed `rmdir` cannot silently drop the children's pending updates and
+  a late writeback cannot recreate the directory.
+* The reserved sidecar namespace is backend-owned: `Put` rejects `<prefix>`,
+  `<prefix>.*` unconditionally (independently of `hide_sidecars`, which is a
+  display policy), and `sidecar_prefix` is validated as a single plain path
+  component at startup (`docs/adr/0014-sidecar-namespace-guard.md`).
+* The parallel helpers (`flushAllPending`, `flushAllMaps`, prefetch and link
+  resolution) share one `runParallel` implementation. The hand-rolled copies
+  released a worker slot on the `ctx.Done()` branch that they had not acquired,
+  which left `wg.Wait()` blocked forever — on a cancelled context the atexit
+  flush could not finish and the process could not exit.
+* The sidecar cache eviction can pick the base root entry: `""` is a legitimate
+  LRU key (touched by every ancestor walk) and is no longer used as the "no
+  victim" sentinel, so the cache cannot stay over its caps.
 * `Purge` falls back to a sidecar-aware recursive delete when the wrapped backend
   returns `fs.ErrorCantPurge` (previously the whole directory could not be
   purged at all, leaking sidecars).

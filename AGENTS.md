@@ -24,10 +24,20 @@ When used for encrypted cloud FUSE mounts, the stack is ordered from bottom to t
 
 ## 2. Repository & Build Conventions
 
-* **Primary Backend Implementation:** `backend/posixmeta/posixmeta.go` (core
-  wrapper, sidecar resolution/cache/writeback) and
-  `backend/posixmeta/link.go` (`proxy_links` virtual `.rclonelink` objects).
-  The `sidecar_layout = dir` map layout lives in
+* **Primary Backend Implementation:** `backend/posixmeta/posixmeta.go` (backend
+  registration, `Options`, `Fs`, `NewFs`, `List`/`ListR`, the object lifecycle
+  and `Command`) plus its siblings:
+  * `sidecar.go` — sidecar reads, `resolve`, ancestor/owner and parent-mode
+    inheritance, `buildSparseSidecar`, `pinChildAttrs`;
+  * `writeback.go` — the debounce queue, worker pool, retries, `quiesce*`,
+    `runParallel` and the sidecar persistence primitives;
+  * `cache.go` — the bounded sidecar LRU (priming, prefetch, invalidation,
+    `cachestats`);
+  * `object.go` / `directory.go` — the wrapped `fs.Object` and `fs.Directory`;
+  * `metadata.go` — POSIX metadata key parsing/splitting/applying and small
+    path helpers.
+  `backend/posixmeta/link.go` holds `proxy_links` virtual `.rclonelink`
+  objects. The `sidecar_layout = dir` map layout lives in
   `backend/posixmeta/dirmap.go` and its `repair` command in
   `backend/posixmeta/repair.go`.
 * **Durability / scale notes:** `docs/durability-and-scale.md` lists what was
@@ -121,7 +131,8 @@ Agents modifying `backend/posixmeta/posixmeta.go` **must** preserve the followin
    * Never persist `atime` or `ctime` into `.posixmeta` sidecars; `SetMetadata` explicitly ignores them so file reads do not trigger remote sidecar uploads.
    * Never persist a zero-value `btime`: Go's zero time and the Unix epoch (`1970-01-01T00:00:00Z`, what rclone's local backend reports from `statx` for filesystems without birth-time support) are treated as absent on read and write, so they are never reported or resurrected by a later update. `store_btime = false` (default `true`) disables btime persistence entirely; an existing stored btime is still reported until the entry's next metadata write drops it. See `docs/adr/0013-btime-storage-policy.md`.
 3. **Sidecar Hiding & Lifecycle Coupling:**
-   * When `hide_sidecars = true` (default), `List` and `NewObject` must filter out any path whose last component is `sidecar_prefix` or starts with `<sidecar_prefix>.`, and `Put` must reject direct writes to sidecar paths. Sidecars are named `<prefix>.<name>` next to their entry (`dir/file` -> `dir/.posixmeta.file`). The one exception is the remote's own root (an `Fs` with no subpath, e.g. `remote = raw:/srv/store` mounted as `pm:`): it has no name, so its sidecar is the bare prefix *inside* it (`/srv/store/.posixmeta`), never in `/srv`. A subpath root keeps the normal form (`pm:dir` -> `<base>/.posixmeta.dir`) (`docs/adr/0009-sidecar-prefix-naming.md`).
+   * When `hide_sidecars = true` (default), `List` and `NewObject` must filter out any path whose last component is `sidecar_prefix` or starts with `<sidecar_prefix>.`, and `Put` must **always** reject direct writes to sidecar paths — the guard does not depend on `hide_sidecars`, which is only a display policy
+     (`docs/adr/0014-sidecar-namespace-guard.md`). `sidecar_prefix` itself must be a single plain path component (no `/`, NUL, `.`/`..`, or surrounding whitespace). Sidecars are named `<prefix>.<name>` next to their entry (`dir/file` -> `dir/.posixmeta.file`). The one exception is the remote's own root (an `Fs` with no subpath, e.g. `remote = raw:/srv/store` mounted as `pm:`): it has no name, so its sidecar is the bare prefix *inside* it (`/srv/store/.posixmeta`), never in `/srv`. A subpath root keeps the normal form (`pm:dir` -> `<base>/.posixmeta.dir`) (`docs/adr/0009-sidecar-prefix-naming.md`).
    * `Move`, `DirMove`, `Remove`, `Rmdir`, and `Purge` must keep sidecars synchronized (moving or deleting `.posixmeta.<entry>` alongside `<entry>`, never deleting a sidecar that stores a proxied symlink during orphan cleanup).
    * With `sidecar_layout = dir` the reserved namespace is the bare `<prefix>`
      (the directory map), `<prefix>.tmp.<id>` (its staging objects) and
@@ -393,7 +404,10 @@ via traps, and reports `PASS`/`FAIL`/`SKIP`/`XFAIL`/`XPASS`.
   `test_cli_dir_layout_*` (`01-cli.sh`, using `PM_CFG_OPTS[sidecar_layout]=dir`
   and `pm_dir_map_path`) and `test_mount_dir_layout_roundtrip`
   (`02-mount-crypt.sh`).
-* Go unit tests: `backend/posixmeta/posixmeta_test.go`
+* Go unit tests: `backend/posixmeta/posixmeta_test.go` (plus `dirmap_test.go`,
+  `link_test.go`, `engine_test.go`, `vfs_gate_test.go`). They run under `-race`
+  in the harness: the backend is heavily concurrent (worker pool, cache,
+  singleflight, atexit flush) and the shutdown paths are only exercised there.
 * Documentation: `test/README.md`
 
 No tests are currently `XFAIL`. `XPASS` means a test marked with `xfail` now

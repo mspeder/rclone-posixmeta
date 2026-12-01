@@ -634,3 +634,50 @@ test_cli_dir_layout_concurrent_copy() {
 	done
 }
 
+
+# Setting attributes on the remote root (`backend setmeta pm:`) stores them in the
+# bare `.posixmeta` object inside the remote root. That object must stay hidden and
+# must not be mistaken for a dir-layout map: otherwise every later listing fails
+# with a bogus layout mismatch and the mount becomes unusable.
+test_cli_root_setmeta_keeps_listing_working() {
+	_cli_setup
+	_cli_make_file a.txt
+
+	pm backend setmeta pm: / -o uid=2001 -o gid=2002 >/dev/null
+	pm_assert_file "$PM_SRC/.posixmeta"
+	pm_assert_json "$(cat "$PM_SRC/.posixmeta")" '.uid' "2001" "root sidecar uid"
+
+	pm_assert_success "ls after root setmeta" pm ls pm:
+	pm_assert_success "lsjson after root setmeta" pm lsjson pm:
+	pm_assert_success "lsf -R after root setmeta" pm lsf -R pm:
+	pm_assert_not_contains "$(pm lsf pm:)" ".posixmeta" "root sidecar stays hidden"
+	pm_assert_eq "0644" "$(pm_meta_of pm: a.txt mode)" "child of the root still resolves"
+}
+
+# The dir layout keeps the root's attributes under the reserved "." key of the
+# root map, so the same operation must keep working there.
+test_cli_dir_layout_root_setmeta() {
+	PM_CFG_OPTS[sidecar_layout]=dir
+	_cli_setup
+	_cli_make_file a.txt
+
+	pm backend setmeta pm: / -o uid=2001 -o gid=2002 >/dev/null
+	pm_assert_json "$(cat "$(pm_dir_map_path '')")" '.entries["."].uid' "2001" "root map dot-key uid"
+	pm_assert_success "ls after root setmeta" pm ls pm:
+	pm_assert_success "lsjson after root setmeta" pm lsjson pm:
+}
+
+# Hiding sidecars is a display policy, not the integrity guard: a payload written
+# to a sidecar path would be parsed as that entry's metadata.
+test_cli_direct_sidecar_write_rejected_without_hiding() {
+	PM_CFG_OPTS[hide_sidecars]=false
+	_cli_setup
+	printf 'payload\n' >"$PM_IN/payload.txt"
+
+	pm_assert_failure "copyto onto a sidecar path without hiding" \
+		pm copyto "$PM_IN/payload.txt" pm:.posixmeta.x.txt
+	pm_assert_no_file "$PM_SRC/.posixmeta.x.txt"
+	pm_assert_failure "copyto onto the bare prefix" \
+		pm copyto "$PM_IN/payload.txt" pm:.posixmeta
+}
+

@@ -66,44 +66,28 @@ func (f *Fs) resolveLinkCandidates(ctx context.Context, candidates map[string]st
 		targets = append(targets, target)
 	}
 
-	n := f.opt.PrefetchWorkers
-	if n <= 0 {
-		n = 1
-	}
-	if n > len(targets) {
-		n = len(targets)
-	}
-
-	var (
-		mu  sync.Mutex
-		wg  sync.WaitGroup
-		sem = make(chan struct{}, n)
-	)
-	for _, target := range targets {
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(target string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			sc, modTime, err := f.getSidecarInfo(ctx, target)
-			if err != nil {
-				fs.CountError(ctx, err)
-				fs.Debugf(f, "posixmeta: cannot read sidecar of %q: %v", target, err)
-				return
-			}
-			if sc == nil || sc.Symlink == "" {
-				return
-			}
-			mu.Lock()
-			links[target] = sidecarLink{
-				remote:  target + fs.LinkSuffix,
-				target:  sc.Symlink,
-				modTime: modTime,
-			}
-			mu.Unlock()
-		}(target)
-	}
-	wg.Wait()
+	var mu sync.Mutex
+	// Read errors are counted and logged per entry, never fatal for the
+	// listing: the entry simply keeps its non-link attributes.
+	_ = runParallel(ctx, targets, f.opt.PrefetchWorkers, func(ctx context.Context, target string) error {
+		sc, modTime, err := f.getSidecarInfo(ctx, target)
+		if err != nil {
+			fs.CountError(ctx, err)
+			fs.Debugf(f, "posixmeta: cannot read sidecar of %q: %v", target, err)
+			return nil
+		}
+		if sc == nil || sc.Symlink == "" {
+			return nil
+		}
+		mu.Lock()
+		links[target] = sidecarLink{
+			remote:  target + fs.LinkSuffix,
+			target:  sc.Symlink,
+			modTime: modTime,
+		}
+		mu.Unlock()
+		return nil
+	})
 	return links
 }
 

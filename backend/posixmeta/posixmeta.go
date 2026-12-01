@@ -400,8 +400,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.SidecarPrefix == "" {
 		opt.SidecarPrefix = defaultSidecarPrefix
 	}
-	if strings.Contains(opt.SidecarPrefix, "/") {
-		return nil, errors.New("posixmeta: 'sidecar_prefix' must not contain '/'")
+	if err := validateSidecarPrefix(opt.SidecarPrefix); err != nil {
+		return nil, err
 	}
 	if legacySuffix, ok := m.Get("sidecar_suffix"); ok && legacySuffix != "" {
 		fs.Logf(nil, "posixmeta: the sidecar_suffix option was removed; sidecars are now '<prefix>.<name>' (sidecar_prefix=%q) and existing '<name>.posixmeta' files are no longer recognised", opt.SidecarPrefix)
@@ -708,6 +708,27 @@ func (f *Fs) isSidecar(remote string) bool {
 	return base == f.opt.SidecarPrefix || strings.HasPrefix(base, f.opt.SidecarPrefix+".")
 }
 
+// validateSidecarPrefix rejects prefixes that cannot be used as an object name.
+//
+// The prefix names real objects (`<prefix>`, `<prefix>.<name>`, and in the dir
+// layout the `<prefix>.tmp.*` staging and `<prefix>.corrupt.*` quarantine
+// objects), so a value that is not a single well-formed path component would
+// make those names ambiguous, unreachable, or escape the directory they belong
+// to. Empty is accepted because NewFs substitutes the default before calling.
+func validateSidecarPrefix(prefix string) error {
+	switch {
+	case prefix == "":
+		return errors.New("posixmeta: 'sidecar_prefix' must not be empty")
+	case prefix == "." || prefix == "..":
+		return fmt.Errorf("posixmeta: 'sidecar_prefix' %q is not a usable object name", prefix)
+	case strings.ContainsAny(prefix, "/\x00"):
+		return errors.New("posixmeta: 'sidecar_prefix' must not contain '/' or NUL")
+	case prefix != strings.TrimSpace(prefix):
+		return errors.New("posixmeta: 'sidecar_prefix' must not have leading or trailing whitespace")
+	}
+	return nil
+}
+
 // sidecarTarget returns the entry a sidecar belongs to. Sidecars and their
 // entries share a directory, so this is a purely local mapping. ok is false for
 // non-sidecars and for the base root's own sidecar, which has no entry name.
@@ -787,7 +808,7 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	}
 
 	out := make(fs.DirEntries, 0, len(entries)+len(links))
-	var prefetch []string
+	var prefetch, absent []string
 	for _, entry := range entries {
 		remote := entry.Remote()
 		if f.isSidecar(remote) {
@@ -799,7 +820,7 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 			if _, ok := sidecarFor[remote]; ok {
 				prefetch = append(prefetch, absRemote)
 			} else {
-				f.primeNegative(absRemote)
+				absent = append(absent, absRemote)
 			}
 			if isLinkRemote(remote) {
 				if _, shadowed := links[strings.TrimSuffix(remote, fs.LinkSuffix)]; shadowed {
@@ -827,6 +848,7 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 			out = append(out, f.newLinkObjectFromSidecar(links[target]))
 		}
 	}
+	f.primeNegatives(absent)
 	f.prefetchSidecars(ctx, prefetch)
 	return out, nil
 }
@@ -955,8 +977,10 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 		absRemote := f.absRemote(strings.TrimSuffix(remote, "/"))
 		f.invalidateCacheAbs(absRemote)
 		// A directory sidecar change also changes the inherited owner of
-		// everything below it.
-		f.invalidateSubtree(f.parentAbs(absRemote))
+		// everything below it. Only the changed entry's subtree is dropped:
+		// invalidating from its parent would also discard its siblings, which
+		// is a full cache scan per notification on a busy mount.
+		f.invalidateSubtree(absRemote)
 		notifyFunc(remote, entryType)
 	}, pollIntervalChan)
 }
@@ -974,11 +998,6 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		return do(ctx)
 	}
 	return nil, fs.ErrorNotImplemented
-}
-
-// parentAbs returns the absolute parent path of absRemote ("" at the base root).
-func (f *Fs) parentAbs(absRemote string) string {
-	return parentRemote(absRemote)
 }
 
 // NewObject finds the object at remote and wraps it with POSIX metadata support.
@@ -1017,8 +1036,12 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 
 func (f *Fs) putObject(ctx context.Context, in io.Reader, src fs.ObjectInfo, options []fs.OpenOption, unchecked bool) (fs.Object, error) {
 	remote := src.Remote()
-	if f.opt.HideSidecars && f.isSidecar(remote) {
-		return nil, fmt.Errorf("posixmeta: cannot write directly to sidecar path %q", remote)
+	// Reserved names belong to this backend, never to user data: a payload
+	// uploaded to a sidecar path would be parsed as an entry's metadata and
+	// could grant arbitrary mode/uid/gid, so the guard is unconditional.
+	// hide_sidecars only controls whether existing sidecars are visible.
+	if f.isSidecar(remote) {
+		return nil, fmt.Errorf("posixmeta: cannot write directly to reserved sidecar path %q", remote)
 	}
 	// A symlink is stored in its sidecar, not as a payload object.
 	if f.opt.ProxyLinks && isLinkRemote(remote) {
@@ -1193,7 +1216,15 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 	if f.dirMode {
 		return f.rmdirMap(ctx, dir)
 	}
-	f.quiesceAbs(ctx, f.absRemote(dir))
+	// Settle the subtree first: a queued writeback for a child would otherwise
+	// re-create the directory after it has been removed (on backends that
+	// create parent directories implicitly), and cancelling those updates
+	// instead would lose metadata of children that still exist when the rmdir
+	// below fails.
+	if err := f.flushPrefixPending(ctx, dir); err != nil {
+		return err
+	}
+	f.quiescePrefix(ctx, dir)
 
 	err := f.wrapped.Rmdir(ctx, dir)
 	if err != nil {
@@ -1538,7 +1569,13 @@ func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[str
 		for k, v := range opt {
 			meta[k] = v
 		}
-		if obj, err := f.NewObject(ctx, target); err == nil {
+		obj, objErr := f.NewObject(ctx, target)
+		switch {
+		case objErr != nil && !errors.Is(objErr, fs.ErrorObjectNotFound) && !errors.Is(objErr, fs.ErrorIsDir):
+			// A transient or permission failure must not silently degrade into
+			// directory metadata for a path that is really an object.
+			return nil, objErr
+		case objErr == nil:
 			type metadataObject interface {
 				fs.Metadataer
 				fs.SetMetadataer
@@ -2321,6 +2358,57 @@ func (f *Fs) flushPendingAbs(ctx context.Context, absRemote string) error {
 	}
 }
 
+// runParallel calls fn for every item with at most workers calls in flight and
+// returns the first error, ctx.Err() included.
+//
+// Every goroutine releases exactly the worker slot it acquired: once ctx is
+// done no further item is scheduled and the call returns when the running ones
+// finish. This helper exists because the hand-rolled copies of this pattern
+// released a slot on the ctx.Done() branch that was never acquired, which
+// deadlocked the flush (and therefore the atexit handler) on a cancelled
+// context.
+func runParallel(ctx context.Context, items []string, workers int, fn func(context.Context, string) error) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	setErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+	sem := make(chan struct{}, workers)
+	for _, item := range items {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			setErr(ctx.Err())
+			wg.Wait()
+			return firstErr
+		}
+		wg.Add(1)
+		go func(item string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			setErr(fn(ctx, item))
+		}(item)
+	}
+	wg.Wait()
+	return firstErr
+}
+
 // flushAllPending persists every queued update. It is used by CleanUp and
 // Shutdown, and by tests; updates that fail stay queued for the retry loop.
 func (f *Fs) flushAllPending(ctx context.Context) error {
@@ -2335,36 +2423,7 @@ func (f *Fs) flushAllPending(ctx context.Context) error {
 	failedBefore := f.writeStat.failed
 	f.mu.Unlock()
 
-	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		firstErr error
-		sem      = make(chan struct{}, max(1, f.opt.WritebackWorkers))
-	)
-	for _, r := range remotes {
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = ctx.Err()
-			}
-			mu.Unlock()
-		}
-		wg.Add(1)
-		go func(r string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if err := f.flushPendingAbs(ctx, r); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-			}
-		}(r)
-	}
-	wg.Wait()
+	firstErr := runParallel(ctx, remotes, f.opt.WritebackWorkers, f.flushPendingAbs)
 
 	if firstErr == nil {
 		f.mu.Lock()
@@ -2388,13 +2447,7 @@ func (f *Fs) flushPrefixPending(ctx context.Context, dir string) error {
 	}
 	f.mu.Unlock()
 
-	var firstErr error
-	for _, r := range remotes {
-		if err := f.flushPendingAbs(ctx, r); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return runParallel(ctx, remotes, f.opt.WritebackWorkers, f.flushPendingAbs)
 }
 
 // cancelPendingAbs drops a queued update without writing it, for cases where the
@@ -2606,19 +2659,32 @@ func (f *Fs) putCacheLocked(absRemote string, sc *sidecarData, modTime time.Time
 // obtained from a directory listing instead of a per-entry remote read. A live
 // positive entry is never downgraded.
 func (f *Fs) primeNegative(absRemote string) {
+	f.primeNegatives([]string{absRemote})
+}
+
+// primeNegatives is primeNegative for a whole listing, in a single pass over the
+// cache lock. Taking f.mu (and running the eviction check) once per entry made a
+// directory read of thousands of entries spend most of its time in lock
+// acquisition.
+func (f *Fs) primeNegatives(absRemotes []string) {
 	if f.dirMode {
 		return // maps are cached as a whole by mapStateFor
 	}
-	if f.opt.CacheTTL <= 0 {
+	if f.opt.CacheTTL <= 0 || len(absRemotes) == 0 {
 		return
 	}
+	now := time.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if ce, ok := f.cache[absRemote]; ok && time.Now().Before(ce.expiresAt) {
-		return
+	for _, absRemote := range absRemotes {
+		if ce, ok := f.cache[absRemote]; ok && now.Before(ce.expiresAt) {
+			continue
+		}
+		f.putCacheLocked(absRemote, nil, time.Time{})
 	}
-	f.putCacheLocked(absRemote, nil, time.Time{})
-	f.evictCacheLocked(absRemote)
+	// keep is "" so the base root entry, which every ancestor walk touches, is
+	// not the one evicted by a listing.
+	f.evictCacheLocked("")
 }
 
 // prefetchSidecars warms the sidecar cache for entries whose sidecar appeared in
@@ -2646,25 +2712,13 @@ func (f *Fs) prefetchSidecars(ctx context.Context, absRemotes []string) {
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 
-	sem := make(chan struct{}, n)
-	var wg sync.WaitGroup
-	for _, absRemote := range absRemotes {
-		select {
-		case sem <- struct{}{}:
-		case <-pctx.Done():
-			wg.Wait()
-			return
+	// Failures are ignored: the on-demand path retries them and reports them.
+	_ = runParallel(pctx, absRemotes, n, func(ctx context.Context, absRemote string) error {
+		if _, err := f.getSidecarAbs(ctx, absRemote); err != nil {
+			fs.Debugf(f, "posixmeta: sidecar prefetch %q failed: %v", absRemote, err)
 		}
-		wg.Add(1)
-		go func(absRemote string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if _, err := f.getSidecarAbs(pctx, absRemote); err != nil {
-				fs.Debugf(f, "posixmeta: sidecar prefetch %q failed: %v", absRemote, err)
-			}
-		}(absRemote)
-	}
-	wg.Wait()
+		return nil
+	})
 }
 
 // evictCacheLocked enforces cache_max_entries and cache_max_size by dropping
@@ -2675,8 +2729,8 @@ func (f *Fs) evictCacheLocked(keep string) (evicted, entries int, bytes int64) {
 	maxEntries := f.opt.CacheMaxEntries
 	maxBytes := int64(f.opt.CacheMaxSize)
 	for (maxEntries > 0 && len(f.cache) > maxEntries) || (maxBytes > 0 && f.cacheBytes > maxBytes) {
-		victim := f.lruVictimLocked(keep)
-		if victim == "" {
+		victim, ok := f.lruVictimLocked(keep)
+		if !ok {
 			break
 		}
 		f.removeCacheEntryLocked(victim)
@@ -2687,7 +2741,12 @@ func (f *Fs) evictCacheLocked(keep string) (evicted, entries int, bytes int64) {
 }
 
 // lruVictimLocked returns the least recently used key that is not keep.
-func (f *Fs) lruVictimLocked(keep string) string {
+//
+// The boolean result matters: "" is the cache key of the base root entry (it is
+// touched by every ancestor walk and therefore often sits at the LRU front), so
+// an empty key cannot double as the "no victim" sentinel without stopping
+// eviction while the cache is still over its caps.
+func (f *Fs) lruVictimLocked(keep string) (string, bool) {
 	for front := f.cacheLRU.Front(); front != nil; front = front.Next() {
 		key, ok := front.Value.(string)
 		if !ok {
@@ -2696,9 +2755,9 @@ func (f *Fs) lruVictimLocked(keep string) string {
 		if key == keep {
 			continue
 		}
-		return key
+		return key, true
 	}
-	return ""
+	return "", false
 }
 
 // removeCacheEntryLocked drops a single entry and keeps the LRU order and byte
